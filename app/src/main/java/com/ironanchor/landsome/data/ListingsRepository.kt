@@ -68,47 +68,60 @@ class ApiException(message: String) : Exception(message)
 
 class ApiConfigurationException(message: String) : Exception(message)
 
-class HttpListingsRepository(baseUrl: String) : ListingsRepository {
+class HttpListingsRepository internal constructor(
+    baseUrl: String,
+    private val connectionFactory: (URL) -> HttpURLConnection,
+) : ListingsRepository {
+    constructor(baseUrl: String) : this(baseUrl, { url ->
+        url.openConnection() as HttpURLConnection
+    })
+
     private val baseUrl = baseUrl
 
     override suspend fun getBarangays(): List<CatalogEntry> = withContext(Dispatchers.IO) {
-        getArray("barangays").map { item ->
-            CatalogEntry(item.getString("barangay_uuid"), item.getString("name"))
+        parseResponse {
+            getArray("barangays").map { item ->
+                CatalogEntry(item.getString("barangay_uuid"), item.getString("name"))
+            }
         }
     }
 
     override suspend fun getLandTypes(): List<CatalogEntry> = withContext(Dispatchers.IO) {
-        getArray("land-types").map { item ->
-            CatalogEntry(item.getString("land_type_uuid"), item.getString("name"))
+        parseResponse {
+            getArray("land-types").map { item ->
+                CatalogEntry(item.getString("land_type_uuid"), item.getString("name"))
+            }
         }
     }
 
     override suspend fun getListings(filters: ListingFilters): List<Listing> = withContext(Dispatchers.IO) {
-        getArray(listingsSearchPath(filters)).map(::parseListing)
+        parseResponse { getArray(listingsSearchPath(filters)).map(::parseListing) }
     }
 
     override suspend fun getListingDetails(listingId: String): ListingDetails = withContext(Dispatchers.IO) {
-        val item = getObject(listingDetailsPath(listingId))
-        val photoItems = item.optJSONArray("photos") ?: JSONArray()
-        val privateDetails = item.optJSONObject("details")
-        ListingDetails(
-            listing = parseListing(item),
-            photos = photoItems.map { photo ->
-                ListingPhoto(
-                    id = photo.getString("listing_photo_uuid"),
-                    storagePath = photo.getString("storage_path"),
-                    displayOrder = photo.optInt("display_order"),
-                )
-            },
-            description = privateDetails?.optStringOrNull("description"),
-            roadAccess = privateDetails?.optStringOrNull("road_access"),
-            waterSource = privateDetails?.optStringOrNull("water_source"),
-            hasElectricity = privateDetails?.let {
-                if (it.has("has_electricity") && !it.isNull("has_electricity")) it.getBoolean("has_electricity") else null
-            },
-            terrain = privateDetails?.optStringOrNull("terrain"),
-            cropsOrTrees = privateDetails?.optStringOrNull("crops_or_trees"),
-        )
+        parseResponse {
+            val item = getObject(listingDetailsPath(listingId))
+            val photoItems = item.optJSONArray("photos") ?: JSONArray()
+            val privateDetails = item.optJSONObject("details")
+            ListingDetails(
+                listing = parseListing(item),
+                photos = photoItems.map { photo ->
+                    ListingPhoto(
+                        id = photo.getString("listing_photo_uuid"),
+                        storagePath = photo.getString("storage_path"),
+                        displayOrder = photo.optInt("display_order"),
+                    )
+                },
+                description = privateDetails?.optStringOrNull("description"),
+                roadAccess = privateDetails?.optStringOrNull("road_access"),
+                waterSource = privateDetails?.optStringOrNull("water_source"),
+                hasElectricity = privateDetails?.let {
+                    if (it.has("has_electricity") && !it.isNull("has_electricity")) it.getBoolean("has_electricity") else null
+                },
+                terrain = privateDetails?.optStringOrNull("terrain"),
+                cropsOrTrees = privateDetails?.optStringOrNull("crops_or_trees"),
+            )
+        }
     }
 
     private fun getArray(path: String): List<JSONObject> {
@@ -118,7 +131,7 @@ class HttpListingsRepository(baseUrl: String) : ListingsRepository {
 
     private fun getObject(path: String): JSONObject {
         val apiBaseUrl = normalizeApiBase(baseUrl)
-        val connection = URL("$apiBaseUrl/$path").openConnection() as HttpURLConnection
+        val connection = connectionFactory(URL("$apiBaseUrl/$path"))
         connection.requestMethod = "GET"
         connection.connectTimeout = CONNECT_TIMEOUT_MILLIS
         connection.readTimeout = READ_TIMEOUT_MILLIS
@@ -171,6 +184,12 @@ class HttpListingsRepository(baseUrl: String) : ListingsRepository {
         verificationStatus = item.optStringOrNull("verification_status"),
         publishedAt = item.optStringOrNull("published_at"),
     )
+
+    private inline fun <T> parseResponse(block: () -> T): T = try {
+        block()
+    } catch (_: JSONException) {
+        throw ApiException("The server returned an invalid response.")
+    }
 
     private fun JSONObject.optStringOrNull(name: String): String? =
         if (!has(name) || isNull(name)) null else optString(name).takeIf(String::isNotBlank)

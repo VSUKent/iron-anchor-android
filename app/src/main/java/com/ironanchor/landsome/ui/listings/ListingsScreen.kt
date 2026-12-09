@@ -40,6 +40,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
 import com.ironanchor.landsome.data.ApiConfigurationException
 import com.ironanchor.landsome.data.ApiException
 import com.ironanchor.landsome.data.CatalogEntry
@@ -67,11 +68,13 @@ data class ListingsUiState(
     val detailError: String? = null,
 )
 
-class ListingsStateHolder(private val repository: ListingsRepository) {
+class ListingsStateHolder(private val repository: ListingsRepository) : ViewModel() {
     var state by mutableStateOf(ListingsUiState())
         private set
+    private var hasLoaded = false
 
-    suspend fun load() {
+    suspend fun load(forceRefresh: Boolean = false) {
+        if (hasLoaded && !forceRefresh) return
         state = state.copy(isLoading = true, error = null)
         try {
             val barangays = repository.getBarangays()
@@ -84,8 +87,11 @@ class ListingsStateHolder(private val repository: ListingsRepository) {
                 landTypes = landTypes,
                 filters = state.filters.copy(offset = 0),
             )
+            hasLoaded = true
+        } catch (cancelled: CancellationException) {
+            state = state.copy(isLoading = false)
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
             state = state.copy(isLoading = false, error = error.displayMessage())
         }
     }
@@ -95,8 +101,10 @@ class ListingsStateHolder(private val repository: ListingsRepository) {
         try {
             val listings = repository.getListings(state.filters)
             state = state.copy(isLoading = false, listings = listings)
+        } catch (cancelled: CancellationException) {
+            state = state.copy(isLoading = false)
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
             state = state.copy(isLoading = false, error = error.displayMessage())
         }
     }
@@ -112,8 +120,10 @@ class ListingsStateHolder(private val repository: ListingsRepository) {
                 listings = state.listings + nextPage,
                 filters = state.filters.copy(offset = nextOffset),
             )
+        } catch (cancelled: CancellationException) {
+            state = state.copy(isLoadingMore = false)
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
             state = state.copy(isLoadingMore = false, error = error.displayMessage())
         }
     }
@@ -122,8 +132,10 @@ class ListingsStateHolder(private val repository: ListingsRepository) {
         state = state.copy(selectedListingId = listingId, detail = null, isDetailLoading = true, detailError = null)
         try {
             state = state.copy(detail = repository.getListingDetails(listingId), isDetailLoading = false)
+        } catch (cancelled: CancellationException) {
+            state = state.copy(isDetailLoading = false)
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException) throw error
             state = state.copy(isDetailLoading = false, detailError = error.displayMessage())
         }
     }
@@ -156,11 +168,24 @@ fun ListingsApp(
     modifier: Modifier = Modifier,
 ) {
     val stateHolder = remember(repository) { ListingsStateHolder(repository) }
+    ListingsApp(stateHolder, modifier)
+}
+
+@Composable
+fun ListingsApp(
+    stateHolder: ListingsStateHolder,
+    modifier: Modifier = Modifier,
+) {
     val state = stateHolder.state
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(stateHolder) {
-        stateHolder.load()
+        val selectedId = stateHolder.state.selectedListingId
+        if (selectedId != null && stateHolder.state.detail == null) {
+            stateHolder.openDetails(selectedId)
+        } else {
+            stateHolder.load()
+        }
     }
 
     BackHandler(enabled = state.selectedListingId != null) {
@@ -179,7 +204,7 @@ fun ListingsApp(
         ListingBrowseScreen(
             state = state,
             stateHolder = stateHolder,
-            onRetry = { scope.launch { stateHolder.load() } },
+            onRetry = { scope.launch { stateHolder.load(forceRefresh = true) } },
             onApplyFilters = { filters -> scope.launch { stateHolder.applyFilters(filters) } },
             onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
             onLoadMore = { scope.launch { stateHolder.loadMore() } },

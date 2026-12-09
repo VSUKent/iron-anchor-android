@@ -9,7 +9,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
-import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ironanchor.landsome.data.ApiException
 import com.ironanchor.landsome.data.CatalogEntry
@@ -22,11 +21,17 @@ import com.ironanchor.landsome.data.ListingsRepositoryProvider
 import com.ironanchor.landsome.ui.listings.ListingsApp
 import com.ironanchor.landsome.ui.theme.LandsomeTheme
 import kotlinx.coroutines.CompletableDeferred
+import org.junit.Assert.assertNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
@@ -55,9 +60,27 @@ class ListingsJourneyTest {
         composeRule.onNodeWithText("Additional details require authentication, which is not part of this milestone.")
             .assertIsDisplayed()
 
-        pressBack()
+        composeRule.activityRule.scenario.onActivity { activity ->
+            activity.onBackPressedDispatcher.onBackPressed()
+        }
+        composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("listing-results").assertIsDisplayed()
+        composeRule.onNodeWithText("Valley farm").assertIsDisplayed()
+    }
+
+    @Test
+    fun slowDetailSurvivesActivityRecreation() {
+        repository.release()
+        repository.holdDetails()
+        composeRule.onNodeWithTag("listing-card-$PUBLIC_LISTING_UUID").performClick()
+        composeRule.onNodeWithTag("listing-detail-loading").assertIsDisplayed()
+
+        composeRule.activityRule.scenario.recreate()
+        composeRule.onNodeWithTag("listing-detail-loading").assertIsDisplayed()
+
+        repository.releaseDetails()
+        composeRule.onNodeWithTag("listing-detail").assertIsDisplayed()
         composeRule.onNodeWithText("Valley farm").assertIsDisplayed()
     }
 }
@@ -115,6 +138,58 @@ class ListingsStatesTest {
     }
 
     @Test
+    fun unavailableNetworkShowsConnectionMessageAndRetry() {
+        val repository = HttpListingsRepository("https://api.example.test") {
+            throw IOException("offline")
+        }
+        composeRule.setContent {
+            LandsomeTheme {
+                ListingsApp(repository)
+            }
+        }
+
+        composeRule.onNodeWithText(
+            "Could not connect to the listings service. Check your connection and try again."
+        ).assertIsDisplayed()
+        composeRule.onNodeWithTag("retry-button").assertIsDisplayed()
+    }
+
+    @Test
+    fun unauthorizedResponseShowsBackendFeedbackWithoutAuthorizationHeader() {
+        val connection = StubHttpURLConnection(
+            URL("https://api.example.test/api/barangays"),
+            statusCode = 401,
+            errorBody = """{"feedback":{"opCode":"IA-401","message":"Sign-in is required."}}""",
+        )
+        val repository = HttpListingsRepository("https://api.example.test") { connection }
+        composeRule.setContent {
+            LandsomeTheme {
+                ListingsApp(repository)
+            }
+        }
+
+        composeRule.onNodeWithText("IA-401: Sign-in is required.").assertIsDisplayed()
+        assertNull(connection.requestHeaders["Authorization"])
+    }
+
+    @Test
+    fun malformedSuccessfulResponseShowsSafeError() {
+        val connection = StubHttpURLConnection(
+            URL("https://api.example.test/api/barangays"),
+            statusCode = 200,
+            body = """{"data":{}}""",
+        )
+        val repository = HttpListingsRepository("https://api.example.test") { connection }
+        composeRule.setContent {
+            LandsomeTheme {
+                ListingsApp(repository)
+            }
+        }
+
+        composeRule.onNodeWithText("The server returned an invalid response.").assertIsDisplayed()
+    }
+
+    @Test
     fun listingControlsAndCardExposeAccessibleNamesAndActions() {
         val repository = FakeListingsRepository()
         composeRule.setListingContent(repository)
@@ -155,17 +230,30 @@ private const val PUBLIC_LISTING_UUID = "123e4567-e89b-12d3-a456-426614174000"
 
 private class FakeListingsRepository : ListingsRepository {
     private val catalogGate = CompletableDeferred<Unit>()
+    private val detailsGate = CompletableDeferred<Unit>()
     private var listings: List<Listing> = listOf(publicListing)
     private var failFirstListingsRequest = false
+    private var firstListingsFailure: Exception? = null
+    private var detailsAreHeld = false
     val listingRequests = AtomicInteger()
 
     fun release(
         listings: List<Listing> = listOf(publicListing),
         failFirstListingsRequest: Boolean = false,
+        firstListingsFailure: Exception? = null,
     ) {
         this.listings = listings
         this.failFirstListingsRequest = failFirstListingsRequest
+        this.firstListingsFailure = firstListingsFailure
         catalogGate.complete(Unit)
+    }
+
+    fun holdDetails() {
+        detailsAreHeld = true
+    }
+
+    fun releaseDetails() {
+        detailsGate.complete(Unit)
     }
 
     override suspend fun getBarangays(): List<CatalogEntry> {
@@ -180,10 +268,12 @@ private class FakeListingsRepository : ListingsRepository {
         if (failFirstListingsRequest && requestNumber == 1) {
             throw ApiException("IA-502: The data service is temporarily unavailable.")
         }
+        if (requestNumber == 1) firstListingsFailure?.let { throw it }
         return listings
     }
 
     override suspend fun getListingDetails(listingId: String): ListingDetails {
+        if (detailsAreHeld) detailsGate.await()
         if (listingId != publicListing.id) {
             throw ApiException("IA-404: The requested resource was not found.")
         }
@@ -197,6 +287,25 @@ private class FakeListingsRepository : ListingsRepository {
             terrain = null,
             cropsOrTrees = null,
         )
+    }
+}
+
+private class StubHttpURLConnection(
+    url: URL,
+    private val statusCode: Int,
+    private val body: String = "",
+    private val errorBody: String = body,
+) : HttpURLConnection(url) {
+    val requestHeaders = mutableMapOf<String, String>()
+
+    override fun connect() = Unit
+    override fun disconnect() = Unit
+    override fun usingProxy() = false
+    override fun getResponseCode() = statusCode
+    override fun getInputStream(): InputStream = ByteArrayInputStream(body.toByteArray())
+    override fun getErrorStream(): InputStream = ByteArrayInputStream(errorBody.toByteArray())
+    override fun setRequestProperty(key: String, value: String) {
+        requestHeaders[key] = value
     }
 }
 

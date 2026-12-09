@@ -5,7 +5,7 @@ Date: 2026-12-09
 
 ## Current state
 
-The Compose app implements public listing browse → listing detail → back to results. It has a testable repository, a Compose state holder, loading/empty/error/retry states, paging, transaction/location/type/price filters, and a local title filter. Authentication, persistence, maps, and image loading remain out of scope.
+The Compose app implements public listing browse → listing detail → back to results. It has a testable repository, a lifecycle-retained `ListingsStateHolder` ViewModel, loading/empty/error/retry states, paging, transaction/location/type/price filters, and a local title filter. Authentication, persistence, maps, and image loading remain out of scope.
 
 ## Baseline build facts
 
@@ -34,7 +34,7 @@ The Compose app implements public listing browse → listing detail → back to 
 | Open a listing and return to results | `ListingDetailsScreen`, `ListingsStateHolder.openDetails()` and `closeDetails()` | `GET /api/listings/<listing_uuid>` |
 | Preserve API contracts and show failures | HTTP repository parses `{data, feedback}`, state holder reports errors and retries; a missing base URL produces a configuration message | Public read endpoints; no bearer token is sent |
 
-`MainActivity` wires `ListingsApp` to `HttpListingsRepository`. `ListingsJourneyTest` installs a fake repository through the instrumentation-only repository override before `ActivityRule` launches `MainActivity`; the UI-state cases use a Compose test host. Tests never send requests to the deployed API.
+`MainActivity` wires `ListingsApp` to `HttpListingsRepository` and obtains its state holder from `ViewModelProvider`, preserving screen state across Activity recreation. `ListingsJourneyTest` installs a fake repository through the instrumentation-only repository override before `ActivityRule` launches `MainActivity`; deterministic HTTP-contract cases inject stub connections. UI-state cases use a Compose test host. Tests never send requests to the deployed API.
 
 The observable product outcome is opening a selected public listing and seeing its API-backed title, sale price, area, and verification state. The public response does not provide private descriptions without authentication.
 
@@ -96,14 +96,38 @@ Minimum build and test commands, from the Android repository root:
 .\gradlew.bat connectedDebugAndroidTest
 ```
 
-`ListingsJourneyTest` exercises loading, empty results, invalid prices (no request is issued), backend failure and retry, accessible controls/listing action, missing configuration, and browse → detail → system Back. Fake listings use the public fields and enum values from the API implementation; private details are absent because no auth token is sent. Live API calls are deliberately excluded from tests.
+`ListingsJourneyTest` exercises loading, empty results, invalid prices (no request is issued), backend failure and retry, simulated network failure and retry, a synthetic unauthorized response (and asserts no Authorization header is sent), malformed successful JSON, accessible controls/listing action, missing configuration, slow detail loading across Activity recreation, and browse → detail → Back. Fake listings use the public fields and enum values from the API implementation; private details are absent because no auth token is sent. Live API calls are deliberately excluded from tests.
 
-## Verification evidence
+## Quality-check evidence (2026-12-09)
 
-- `.\gradlew.bat assembleDebug testDebugUnitTest assembleDebugAndroidTest connectedDebugAndroidTest` — passed with Oracle JDK 25.0.2.
-- Unit tests: 13 passed, 0 failures. Connected Android 12 device tests: 8 passed, 0 failures (1 sample instrumented test, 1 journey test, and 6 UI-state tests).
-- Tests use the Compose test host and fake repository only; they do not call the configured deployment URL.
-- Live API verification is pending because the supplied deployment currently returns `IA-502` for listing reads.
+- Toolchain/build: `.\gradlew.bat assembleDebug testDebugUnitTest assembleDebugAndroidTest connectedDebugAndroidTest lintDebug` completed with Oracle JDK 25.0.2. Unit tests: 13 passed. Android instrumentation: 12 passed, 0 failed on both the API 26 emulator and physical Vivo Android 12/API 31 device. The initial aggregate invocation encountered an APK already-installed collision on API 26; a full instrumentation rerun completed successfully on both devices.
+- Target SDK: all 12 instrumentation tests passed on the API 36 emulator. The primary journey test also passed with small (320×640 dp) and large (1280×800 dp) display profiles on API 36. No foldable was available.
+- Upgrade: installed the prior scaffold (`8ba2006`) on API 26, then installed and launched this milestone as an in-place update. Package identity remains `com.ironanchor.landsome`, versionCode `1`, versionName `1.0.0`. There is no local database or persisted user data to migrate.
+- Unit/build tasks: `assembleDebug`, `testDebugUnitTest`, and `assembleDebugAndroidTest` passed. No separate Gradle integration-test task exists; `connectedDebugAndroidTest` is the available instrumented/UI suite.
+- Lint: completed with 21 findings and no errors. Findings include the mandated targetSdk 36 while SDK 37 is available, dependency-version notices, an obsolete third-party lint check, unused resources/vector path, and a redundant manifest label. They were not changed as unrelated to this journey.
+- Live API, read-only: `GET /api/listings?limit=1&offset=0` returned HTTP 502 (`IA-502`); `GET /api/barangays` and `GET /api/land-types` returned HTTP 200. Response bodies were not printed. The listing journey has not been verified against live data and remains pending.
+
+### Defects fixed and before/after evidence
+
+| Before | Root fix | Regression evidence |
+|---|---|---|
+| AndroidX Test / Espresso 3.5.1 failed on newer Android with a removed `InputManager.getInstance()` call. | Upgraded AndroidX Test JUnit to 1.3.0 and Espresso to 3.7.0. | The instrumentation suite passed on API 26, API 36, and the physical API 31 device; the API 37 suite also passed after the dependency upgrade. |
+| The listings state holder was tied to the Activity/Compose composition, so recreation could discard in-flight screen state and leave interrupted detail loading unresolved. | Obtain the state holder through `ViewModelProvider`, reset loading state on cancellation, and retry interrupted detail loading after recreation. | `slowDetailSurvivesActivityRecreation` recreates the Activity while details are held pending and verifies the primary outcome; it passes on API 26, API 36, and API 31. |
+| A successful HTTP response with an invalid JSON envelope could leak a parsing exception instead of producing the normal API error state. | Translate malformed JSON structures to `ApiException` and expose the existing safe error/retry UI. | `malformedSuccessfulResponseShowsSafeError` uses a synthetic HTTP 200 response with an invalid `data` shape and passes. |
+
+### Requested scenario applicability and limits
+
+| Scenario | Evidence / status |
+|---|---|
+| Denied permissions | Not applicable: the app declares only normal install-time `INTERNET`; it requests no runtime permissions. |
+| Unavailable network | Simulated with an injected `IOException`; the error and retry UI were verified. Device airplane mode / physical network loss was not tested. |
+| Lifecycle recreation | Verified while a fake detail request was held pending; the Activity was recreated and the detail journey completed. |
+| Empty data and slow response | Verified with deterministic fake repositories; no uncontrolled production data was used. |
+| Unauthorized request | Synthetic HTTP 401 verified; the public client sends no Authorization header. The deployed route was not probed for unauthorized behavior. |
+| Malformed response | Synthetic HTTP 200 with an invalid `data` shape verified that the repository returns a safe API error. |
+| Upgrade behavior | Prior scaffold to current build installed and launched in place on API 26. No persistent app data or schema migration exists, so migration behavior is not applicable. |
+| Live integration | Pending: listings return IA-502. Catalog GET status codes were checked read-only; no live response body or listing data was used in tests. |
+| Physical-device limitations | One physical Android 12/API 31 device was available; other screen sizes were emulator profiles, not separate physical devices. |
 
 ## Code-backed implementation gaps
 
@@ -119,10 +143,10 @@ Minimum build and test commands, from the Android repository root:
 
 1. `assembleDebug` succeeds with the pinned wrapper and Oracle JDK 25, and the built app retains application ID `com.ironanchor.landsome`.
 2. Unit tests cover API URL normalization, endpoint query construction, IA error mapping, and valid/invalid price bounds.
-3. Instrumented tests pass on a connected device for loading, empty results, invalid input, IA-502 retry, accessible listing controls, missing configuration, and the primary browse → detail → back journey.
+3. Instrumented tests pass on API 26 and API 36, with the primary journey also passing on small and large API 36 display profiles; the physical API 31 device also passes the full suite. Covered states include loading, empty results, invalid input, backend failure/retry, simulated network failure, malformed/unauthorized responses, accessibility, missing configuration, lifecycle recreation, and browse → detail → back.
 4. Loading, empty, retryable error, and missing-configuration states remain visible; no storage path or exact coordinate is rendered.
 5. Do not add area-range filtering until the API range-combination defect is fixed. Defer authenticated/private detail, photo previews, maps, and offline sync until their API/security contracts are ready.
 6. Live API verification remains pending until `https://iron-anchor-api.vercel.app` stops returning `IA-502`; the debug client is configured but tests do not query production data.
-7. Complete accessibility, lifecycle, connected-device tests, and release gates before shipping.
+7. Release gates remain: verify the journey against the live API after IA-502 is resolved; test physical devices across more Android versions and form factors; perform a real device network-loss check; and complete release signing, backup/privacy, and accessibility review. Runtime-permission denial and local-data migration are not applicable to this milestone.
 
 For final milestone acceptance, reference the measurable conditions in `../iron-anchor-specs/maintenance/traceability-audit.md`.
