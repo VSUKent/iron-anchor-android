@@ -1,6 +1,6 @@
 # Iron Anchor Android Handoff
 
-Status: Listing discovery implemented; live API verification pending
+Status: Listing discovery implemented; live API journey verified on API 26 emulator
 Date: 2026-12-09
 
 ## Current state
@@ -40,7 +40,11 @@ The observable product outcome is opening a selected public listing and seeing i
 
 ## API configuration
 
-`gradle.properties` sets the non-secret `ironAnchorApiBaseUrl` Gradle property to `https://iron-anchor-api.vercel.app`; the debug build uses this value and the release build is configured for the same HTTPS endpoint. The client appends `/api` unless the supplied path already ends in `/api`, and requires HTTPS. If the debug property is omitted, the app shows an actionable configuration error rather than using a placeholder or crashing. Live API verification is pending: the supplied deployment currently returns `IA-502` for listings.
+`gradle.properties` sets the non-secret `ironAnchorApiBaseUrl` Gradle property to `https://iron-anchor-api.vercel.app`; the debug build uses this value and the release build is configured for the same HTTPS endpoint. The client appends `/api` unless the supplied path already ends in `/api`, and requires HTTPS. If the debug property is omitted, the app shows an actionable configuration error rather than using a placeholder or crashing.
+
+Read-only live verification on 2026-12-09 returned HTTP 200 for listings (five active test listings), barangays, land types, and listing details. The Android browse-to-detail smoke test completed on the API 26 emulator. A live instrumentation attempt on the physical Android 12/API 31 device failed before a Compose hierarchy was available; the live journey on that device remains unverified. No listing response bodies or listing values are recorded here.
+
+The client parser accepted the live listing, catalog, detail, and photo metadata shapes. Live filter-result counts matched backend behavior: transaction type (3), barangay (1), land type (2), minimum price (3), maximum price (3), combined filters (1). Pagination returned distinct records in pages of 2, 2, and 1. No API parser or filter mismatch was found.
 
 This property is a public base URL, not a credential. Proxy keys, API keys, and tokens are not stored in the Android project or sent by the browse/detail client.
 
@@ -97,7 +101,6 @@ The web proxy is not an Android contract. Android should call the native API dir
 
 ### Known release issues
 
-- Live `GET /api/listings` still returns HTTP 502 (`IA-502`), so the primary journey has not been verified against the deployed listing data.
 - The app is a public browse/detail milestone only; authentication, offline persistence/sync, image delivery, and map support remain unimplemented.
 - Review Android backup exclusions and signer-certificate/upload-key policy before distribution.
 
@@ -117,7 +120,7 @@ Minimum build and test commands, from the Android repository root:
 .\gradlew.bat connectedDebugAndroidTest
 ```
 
-`ListingsJourneyTest` exercises loading, empty results, invalid prices (no request is issued), backend failure and retry, simulated network failure and retry, a synthetic unauthorized response (and asserts no Authorization header is sent), malformed successful JSON, accessible controls/listing action, missing configuration, slow detail loading across Activity recreation, and browse → detail → Back. Fake listings use the public fields and enum values from the API implementation; private details are absent because no auth token is sent. Live API calls are deliberately excluded from tests.
+`ListingsJourneyTest` exercises loading, empty results, invalid prices (no request is issued), backend failure and retry, simulated network failure and retry, a synthetic unauthorized response (and asserts no Authorization header is sent), malformed successful JSON, accessible controls/listing action, missing configuration, slow detail loading across Activity recreation, and browse → detail → Back. Fake listings use the public fields and enum values from the API implementation; private details are absent because no auth token is sent. The committed tests do not call the live API; a temporary live instrumentation smoke test was removed after verification.
 
 ## Quality-check evidence (2026-12-09)
 
@@ -126,7 +129,7 @@ Minimum build and test commands, from the Android repository root:
 - Upgrade: installed the prior scaffold (`8ba2006`) on API 26, then installed and launched this milestone as an in-place update. Package identity remains `com.ironanchor.landsome`, versionCode `1`, versionName `1.0.0`. There is no local database or persisted user data to migrate.
 - Unit/build tasks: `assembleDebug`, `testDebugUnitTest`, and `assembleDebugAndroidTest` passed. No separate Gradle integration-test task exists; `connectedDebugAndroidTest` is the available instrumented/UI suite.
 - Lint: completed with 21 findings and no errors. Findings include the mandated targetSdk 36 while SDK 37 is available, dependency-version notices, an obsolete third-party lint check, unused resources/vector path, and a redundant manifest label. They were not changed as unrelated to this journey.
-- Live API, read-only: `GET /api/listings?limit=1&offset=0` returned HTTP 502 (`IA-502`); `GET /api/barangays` and `GET /api/land-types` returned HTTP 200. Response bodies were not printed. The listing journey has not been verified against live data and remains pending.
+- Live API, read-only (2026-12-09): listing, barangay, land-type, and all five listing-detail GET requests returned HTTP 200. The live browse-to-detail smoke test passed on the API 26 emulator. The physical API 31 live test did not reach a Compose hierarchy and remains unverified; the committed fake-data instrumented suite passed on both connected devices. No live response bodies or listing values were printed or retained in this handoff.
 
 ### Defects fixed and before/after evidence
 
@@ -147,13 +150,12 @@ Minimum build and test commands, from the Android repository root:
 | Unauthorized request | Synthetic HTTP 401 verified; the public client sends no Authorization header. The deployed route was not probed for unauthorized behavior. |
 | Malformed response | Synthetic HTTP 200 with an invalid `data` shape verified that the repository returns a safe API error. |
 | Upgrade behavior | Prior scaffold to current build installed and launched in place on API 26. No persistent app data or schema migration exists, so migration behavior is not applicable. |
-| Live integration | Pending: listings return IA-502. Catalog GET status codes were checked read-only; no live response body or listing data was used in tests. |
-| Physical-device limitations | One physical Android 12/API 31 device was available; other screen sizes were emulator profiles, not separate physical devices. |
+| Live integration | Read-only GETs for listings, catalogs, and all five listing details returned HTTP 200; live parsing/filter counts and paging matched the implementation. The live journey passed on the API 26 emulator. |
+| Physical-device limitations | The fake-data instrumented suite passed on the physical Android 12/API 31 device, but its live smoke attempt failed before a Compose hierarchy was available. Live journey behavior on that device remains unverified. Other screen sizes were emulator profiles, not separate physical devices. |
 
 ## Code-backed implementation gaps
 
 - The title filter searches only the listings already loaded by paging; it is not server-side full-text search.
-- The deployed API currently returns `IA-502` for listing reads; the Android UI will show the API feedback and retry action. Root cause and recovery are unresolved outside this repository.
 - There is no area-range control. The API's current browse query builder stores combined price and area ranges in one `and` expression, so submitting both dimensions can overwrite one range. Fix the API before exposing both dimensions together.
 - The API bearer stub is not production authentication.
 - The owner listing PATCH contract and feature/favorite/alert/report route validation have known cross-repository drift that later Android milestones must not mask.
@@ -167,7 +169,7 @@ Minimum build and test commands, from the Android repository root:
 3. Instrumented tests pass on API 26 and API 36, with the primary journey also passing on small and large API 36 display profiles; the physical API 31 device also passes the full suite. Covered states include loading, empty results, invalid input, backend failure/retry, simulated network failure, malformed/unauthorized responses, accessibility, missing configuration, lifecycle recreation, and browse → detail → back.
 4. Loading, empty, retryable error, and missing-configuration states remain visible; no storage path or exact coordinate is rendered.
 5. Do not add area-range filtering until the API range-combination defect is fixed. Defer authenticated/private detail, photo previews, maps, and offline sync until their API/security contracts are ready.
-6. Live API verification remains pending until `https://iron-anchor-api.vercel.app` stops returning `IA-502`; the debug client is configured but tests do not query production data.
-7. Release gates remain: verify the journey against the live API after IA-502 is resolved; test physical devices across more Android versions and form factors; perform a real device network-loss check; and complete backup/privacy, signer-certificate/upload-key, and accessibility review. Runtime-permission denial and local-data migration are not applicable to this milestone.
+6. The live browse-to-detail journey has been verified on the API 26 emulator against the current deployment. Repeat live verification on the physical API 31 device after resolving the test-runner issue; keep committed automated tests isolated from production data.
+7. Release gates remain: test physical devices across more Android versions and form factors; perform a real device network-loss check; and complete backup/privacy, signer-certificate/upload-key, and accessibility review. Runtime-permission denial and local-data migration are not applicable to this milestone.
 
 For final milestone acceptance, reference the measurable conditions in `../iron-anchor-specs/maintenance/traceability-audit.md`.
