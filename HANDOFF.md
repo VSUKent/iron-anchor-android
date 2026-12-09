@@ -40,7 +40,7 @@ The observable product outcome is opening a selected public listing and seeing i
 
 ## API configuration
 
-`gradle.properties` sets the non-secret `ironAnchorApiBaseUrl` Gradle property to `https://iron-anchor-api.vercel.app`. The debug build uses this value; the release BuildConfig field stays empty. The client appends `/api` unless the supplied path already ends in `/api`, and requires HTTPS. If the property is omitted, the app shows an actionable configuration error rather than using a placeholder or crashing. Live API verification is pending: the supplied deployment currently returns `IA-502` for listings.
+`gradle.properties` sets the non-secret `ironAnchorApiBaseUrl` Gradle property to `https://iron-anchor-api.vercel.app`; the debug build uses this value and the release build is configured for the same HTTPS endpoint. The client appends `/api` unless the supplied path already ends in `/api`, and requires HTTPS. If the debug property is omitted, the app shows an actionable configuration error rather than using a placeholder or crashing. Live API verification is pending: the supplied deployment currently returns `IA-502` for listings.
 
 This property is a public base URL, not a credential. Proxy keys, API keys, and tokens are not stored in the Android project or sent by the browse/detail client.
 
@@ -77,8 +77,29 @@ The web proxy is not an Android contract. Android should call the native API dir
 - The app displays only the public listing response and does not send bearer credentials. Private detail fields returned only for authenticated requests are therefore not expected.
 - Photo metadata contains storage paths but no image URL. The app does not render or display those paths.
 - Public browse does not expose exact coordinates; the app does not request or display them.
-- Backup rules and secret exclusions require an explicit design decision.
+- Signing key files and local signing-property files are excluded from Git; the existing key is not committed. Android app-data backup exclusions still require an explicit policy before release.
 - Authentication must be production sign-in, not `SESSION_TOKENS_JSON`, before release.
+
+## Release build record (2026-12-09)
+
+- Build command: `.\gradlew.bat :app:bundleRelease` — succeeded with the pinned Gradle wrapper and Oracle JDK 25.0.2.
+- Bundle: `app/build/outputs/bundle/release/app-release.aab` (absolute path: `C:\repos\iron-anchor-ecosystem\iron-anchor-android\app\build\outputs\bundle\release\app-release.aab`).
+- SHA-256: `FC7380F3F905FE62F3C032A3AB6BC8E0EB726D35689022726C4356FD1CA0EAFE`.
+- Signature: `jarsigner -verify` reported `jar verified`. The bundle uses the existing `android/app/release-key.p12` with alias `release`; `RELEASE_STORE_PASSWORD` and `RELEASE_KEY_PASSWORD` are read as Gradle properties. Supply them through user-level or CI Gradle properties, not the repository `gradle.properties`; password values are not stored in this repository or recorded here.
+- Release `BuildConfig.API_BASE_URL` was checked as `https://iron-anchor-api.vercel.app`. Application ID/package remain `com.ironanchor.landsome`, versionCode `1`, versionName `1.0.0`.
+- The signer certificate is self-signed and has no timestamp; JDK verification reports an untrusted certificate chain. Signature integrity verified locally, but the certificate warning should be reviewed as part of upload-key/store release procedures.
+- This bundle is a local release candidate only; it has not been uploaded or published.
+
+### Release notes
+
+- Provides public listing browse and listing details, with paging, filters, loading/empty/error/retry states, and accessibility labels.
+- Uses the configured production API URL for release builds. No authentication, local persistence, maps, or photo loading are included.
+
+### Known release issues
+
+- Live `GET /api/listings` still returns HTTP 502 (`IA-502`), so the primary journey has not been verified against the deployed listing data.
+- The app is a public browse/detail milestone only; authentication, offline persistence/sync, image delivery, and map support remain unimplemented.
+- Review Android backup exclusions and signer-certificate/upload-key policy before distribution.
 
 ## Existing tests
 
@@ -147,6 +168,6 @@ Minimum build and test commands, from the Android repository root:
 4. Loading, empty, retryable error, and missing-configuration states remain visible; no storage path or exact coordinate is rendered.
 5. Do not add area-range filtering until the API range-combination defect is fixed. Defer authenticated/private detail, photo previews, maps, and offline sync until their API/security contracts are ready.
 6. Live API verification remains pending until `https://iron-anchor-api.vercel.app` stops returning `IA-502`; the debug client is configured but tests do not query production data.
-7. Release gates remain: verify the journey against the live API after IA-502 is resolved; test physical devices across more Android versions and form factors; perform a real device network-loss check; and complete release signing, backup/privacy, and accessibility review. Runtime-permission denial and local-data migration are not applicable to this milestone.
+7. Release gates remain: verify the journey against the live API after IA-502 is resolved; test physical devices across more Android versions and form factors; perform a real device network-loss check; and complete backup/privacy, signer-certificate/upload-key, and accessibility review. Runtime-permission denial and local-data migration are not applicable to this milestone.
 
 For final milestone acceptance, reference the measurable conditions in `../iron-anchor-specs/maintenance/traceability-audit.md`.

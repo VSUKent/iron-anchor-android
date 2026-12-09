@@ -4,6 +4,10 @@ plugins {
 }
 
 val configuredApiBaseUrl = providers.gradleProperty("ironAnchorApiBaseUrl").orElse("").get()
+val escapedApiBaseUrl = configuredApiBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+val releaseApiBaseUrl = "https://iron-anchor-api.vercel.app"
+val releaseStorePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
+val releaseKeyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
 
 android {
     namespace = "com.ironanchor.landsome"
@@ -25,15 +29,29 @@ android {
         buildConfig = true
         compose = true
     }
+    signingConfigs {
+        create("release") {
+            storeFile = rootProject.file("android/app/release-key.p12")
+            storePassword = releaseStorePassword
+            keyAlias = "release"
+            keyPassword = releaseKeyPassword
+        }
+    }
     buildTypes {
         debug {
             buildConfigField(
                 "String",
                 "API_BASE_URL",
-                "\"${configuredApiBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+                "\"$escapedApiBaseUrl\""
             )
         }
         release {
+            signingConfig = signingConfigs.getByName("release")
+            buildConfigField(
+                "String",
+                "API_BASE_URL",
+                "\"$releaseApiBaseUrl\""
+            )
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

@@ -13,3 +13,15 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local Android signing material and credentials
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.key
+*.pem
+**/*keystore*.properties
+**/*signing*.properties
+gradle-local.properties
+android/app/upload_certificate.pem
