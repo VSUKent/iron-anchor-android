@@ -34,9 +34,19 @@ Use `../iron-anchor-specs/design/api/reference.md` as the contract baseline and 
 - `/api/admin/*`
 - `/api/sync/*`
 
-Native requests need bearer authentication and idempotency keys on mutations. No Android API configuration or networking dependency exists yet.
+Native feature mutations need bearer authentication and idempotency keys. Sync pushes use UUID and `updated_at` LWW instead. No Android API configuration or networking dependency exists yet.
 
 The web proxy is not an Android contract. Android should call the native API directly unless a later security-approved adapter is introduced.
+
+### Offline sync timestamp contract
+
+- Send sync rows to `POST /api/sync/<table>` under `{ "items": [...] }`; do not add an `Idempotency-Key` for sync push.
+- Every sync row is identified by its table-specific `*_uuid`.
+- `updated_at` is required for meaningful conflict handling and must be an ISO-8601 timestamp with a timezone, for example `2026-12-09T08:50:48Z` or `2026-12-09T16:50:48+08:00`.
+- Android should generate `updated_at` from the actual local mutation time, represented as UTC (for example `Instant.now().toString()`), and include it in newly changed rows. It must not use server reception time or a wall-clock text with no timezone.
+- For a newly inserted sync row with no `updated_at`, the API server stamps `_iso_now()`; Android should avoid relying on this fallback because subsequent offline changes need a local timestamp it controls.
+- On pull, store the server-returned `updated_at` and use it for the next local modification.
+- Newer `updated_at` wins; equal timestamps use archive-over-live tie behavior. Android must never resurrect an archived row.
 
 ## Security and privacy
 
