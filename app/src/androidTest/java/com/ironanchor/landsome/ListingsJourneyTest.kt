@@ -12,12 +12,16 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ironanchor.landsome.data.ApiException
 import com.ironanchor.landsome.data.CatalogEntry
+import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.HttpListingsRepository
+import com.ironanchor.landsome.data.InMemoryWorkspaceRepository
 import com.ironanchor.landsome.data.Listing
 import com.ironanchor.landsome.data.ListingDetails
 import com.ironanchor.landsome.data.ListingFilters
 import com.ironanchor.landsome.data.ListingsRepository
 import com.ironanchor.landsome.data.ListingsRepositoryProvider
+import com.ironanchor.landsome.data.WorkspaceRepositoryProvider
+import com.ironanchor.landsome.ui.app.GoogleSignInTestHook
 import com.ironanchor.landsome.ui.listings.ListingsApp
 import com.ironanchor.landsome.ui.theme.LandsomeTheme
 import kotlinx.coroutines.CompletableDeferred
@@ -37,9 +41,19 @@ import java.util.concurrent.atomic.AtomicInteger
 @RunWith(AndroidJUnit4::class)
 class ListingsJourneyTest {
     private val repository = FakeListingsRepository()
+    private val workspace = InMemoryWorkspaceRepository()
 
     init {
         ListingsRepositoryProvider.instrumentationOverride = repository
+        WorkspaceRepositoryProvider.instrumentationOverride = workspace
+        GoogleSignInTestHook.invokerOverride = {
+            GoogleSignInOutcome.Success(
+                displayName = "Kent Aseo",
+                email = "kentaseo073@gmail.com",
+                avatarUrl = null,
+                idToken = "test-token",
+            )
+        }
     }
 
     @get:Rule
@@ -48,17 +62,24 @@ class ListingsJourneyTest {
     @After
     fun clearRepositoryOverride() {
         ListingsRepositoryProvider.instrumentationOverride = null
+        WorkspaceRepositoryProvider.instrumentationOverride = null
+        GoogleSignInTestHook.invokerOverride = null
     }
 
     @Test
     fun cleanLaunchBrowseListingOpenDetailsAndReturnToResults() {
         repository.release()
 
+        composeRule.onNodeWithTag("onboarding-screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("onboarding-skip-button").performClick()
+
+        composeRule.onNodeWithTag("login-screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("browse-as-guest-button").performClick()
+
         composeRule.onNodeWithTag("listing-card-$PUBLIC_LISTING_UUID").performClick()
         composeRule.onNodeWithTag("listing-detail").assertIsDisplayed()
         composeRule.onNodeWithText("Valley farm").assertIsDisplayed()
-        composeRule.onNodeWithText("Additional details require authentication, which is not part of this milestone.")
-            .assertIsDisplayed()
+        composeRule.onNodeWithTag("guest-detail-gate").assertIsDisplayed()
 
         composeRule.activityRule.scenario.onActivity { activity ->
             activity.onBackPressedDispatcher.onBackPressed()
@@ -73,6 +94,9 @@ class ListingsJourneyTest {
     fun slowDetailSurvivesActivityRecreation() {
         repository.release()
         repository.holdDetails()
+
+        composeRule.onNodeWithTag("onboarding-skip-button").performClick()
+        composeRule.onNodeWithTag("browse-as-guest-button").performClick()
         composeRule.onNodeWithTag("listing-card-$PUBLIC_LISTING_UUID").performClick()
         composeRule.onNodeWithTag("listing-detail-loading").assertIsDisplayed()
 
@@ -82,6 +106,29 @@ class ListingsJourneyTest {
         repository.releaseDetails()
         composeRule.onNodeWithTag("listing-detail").assertIsDisplayed()
         composeRule.onNodeWithText("Valley farm").assertIsDisplayed()
+    }
+
+    @Test
+    fun signInModeChooserBuyerSearchMapAndSellerWorkspaceJourney() {
+        repository.release()
+
+        composeRule.onNodeWithTag("onboarding-skip-button").performClick()
+        composeRule.onNodeWithTag("google-signin-button").performClick()
+        composeRule.onNodeWithTag("mode-chooser-screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("mode-buy-card").performClick()
+
+        composeRule.onNodeWithTag("listing-card-$PUBLIC_LISTING_UUID").assertIsDisplayed()
+        composeRule.onNodeWithTag("save-listing-$PUBLIC_LISTING_UUID").performClick()
+
+        composeRule.onNodeWithTag("buyer-tab-search").performClick()
+        composeRule.onNodeWithTag("search-mode-map").performClick()
+        composeRule.onNodeWithTag("baybay-map-view").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("buyer-tab-profile").performClick()
+        composeRule.onNodeWithTag("switch-mode-button").performClick()
+        composeRule.onNodeWithTag("seller-posts-screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("post-land-button").performClick()
+        composeRule.onNodeWithTag("listing-editor-screen").assertIsDisplayed()
     }
 }
 

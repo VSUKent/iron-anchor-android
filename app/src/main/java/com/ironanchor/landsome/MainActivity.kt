@@ -1,50 +1,79 @@
 package com.ironanchor.landsome
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.ironanchor.landsome.data.EmailAuthServiceProvider
 import com.ironanchor.landsome.data.ListingsRepositoryProvider
-import com.ironanchor.landsome.ui.listings.ListingsApp
-import com.ironanchor.landsome.ui.listings.ListingsStateHolder
+import com.ironanchor.landsome.data.ThemePreference
+import com.ironanchor.landsome.data.WorkspaceRepositoryProvider
+import com.ironanchor.landsome.ui.app.LandsomeApp
+import com.ironanchor.landsome.ui.app.LandsomeAppStateHolder
 import com.ironanchor.landsome.ui.theme.LandsomeTheme
 
 open class MainActivity : ComponentActivity() {
-    private val listingsStateHolder: ListingsStateHolder by lazy {
+    private val appStateHolder: LandsomeAppStateHolder by lazy {
         ViewModelProvider(
             this,
             object : ViewModelProvider.Factory {
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                    if (!modelClass.isAssignableFrom(ListingsStateHolder::class.java)) {
+                    if (!modelClass.isAssignableFrom(LandsomeAppStateHolder::class.java)) {
                         throw IllegalArgumentException("Unsupported ViewModel type: ${modelClass.name}")
                     }
                     return modelClass.cast(
-                        ListingsStateHolder(
-                            ListingsRepositoryProvider.create(BuildConfig.API_BASE_URL),
+                        LandsomeAppStateHolder(
+                            listingsRepository = ListingsRepositoryProvider.create(BuildConfig.API_BASE_URL),
+                            workspaceRepository = WorkspaceRepositoryProvider.create(applicationContext),
+                            emailAuthService = EmailAuthServiceProvider.create(),
                         ),
-                    ) ?: throw IllegalStateException("Could not create ListingsStateHolder.")
+                    ) ?: throw IllegalStateException("Could not create LandsomeAppStateHolder.")
                 }
             },
-        )[ListingsStateHolder::class.java]
+        )[LandsomeAppStateHolder::class.java]
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            LandsomeTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    ListingsApp(
-                        stateHolder = listingsStateHolder,
-                        modifier = Modifier.padding(innerPadding)
-                    )
-                }
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (appStateHolder.state.themePreference) {
+                ThemePreference.SYSTEM -> systemDark
+                ThemePreference.LIGHT -> false
+                ThemePreference.DARK -> true
+            }
+
+            DisposableEffect(isDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+
+            LandsomeTheme(darkTheme = isDark) {
+                LandsomeApp(
+                    stateHolder = appStateHolder,
+                    isDarkTheme = isDark,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
