@@ -1,11 +1,36 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
 
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use(::load)
+    }
+}
+
 val configuredApiBaseUrl = providers.gradleProperty("ironAnchorApiBaseUrl").orElse("").get()
 val escapedApiBaseUrl = configuredApiBaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
 val releaseApiBaseUrl = "https://iron-anchor-api.vercel.app"
+val configuredGoogleWebClientId = providers.gradleProperty("googleWebClientId")
+    .orElse(localProps.getProperty("googleWebClientId") ?: "")
+    .get()
+val escapedGoogleWebClientId = configuredGoogleWebClientId.replace("\\", "\\\\").replace("\"", "\\\"")
+val configuredSupabaseUrl = providers.gradleProperty("supabaseUrl")
+    .orElse(localProps.getProperty("supabaseUrl") ?: "https://shratujcskhkkxjtskrh.supabase.co")
+    .get()
+val escapedSupabaseUrl = configuredSupabaseUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+val configuredSupabaseKey = providers.gradleProperty("supabasePublishableKey")
+    .orElse(localProps.getProperty("supabasePublishableKey") ?: "")
+    .get()
+val escapedSupabaseKey = configuredSupabaseKey.replace("\\", "\\\\").replace("\"", "\\\"")
+val configuredResetRedirectUrl = providers.gradleProperty("passwordResetRedirectUrl")
+    .orElse(localProps.getProperty("passwordResetRedirectUrl") ?: "https://iron-anchor-web.vercel.app/reset-password")
+    .get()
+val escapedResetRedirectUrl = configuredResetRedirectUrl.replace("\\", "\\\\").replace("\"", "\\\"")
 val releaseStorePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
 val releaseKeyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
 
@@ -24,6 +49,10 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "API_BASE_URL", "\"\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$escapedGoogleWebClientId\"")
+        buildConfigField("String", "SUPABASE_URL", "\"$escapedSupabaseUrl\"")
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"$escapedSupabaseKey\"")
+        buildConfigField("String", "PASSWORD_RESET_REDIRECT_URL", "\"$escapedResetRedirectUrl\"")
     }
     buildFeatures {
         buildConfig = true
@@ -74,6 +103,11 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.osmdroid.android)
+    implementation(libs.coil.compose)
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services)
+    implementation(libs.google.identity.googleid)
     testImplementation(libs.junit)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
