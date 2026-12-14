@@ -12,8 +12,12 @@ import com.ironanchor.landsome.data.AppMode
 import com.ironanchor.landsome.data.AuthProvider
 import com.ironanchor.landsome.data.BaybayBarangays
 import com.ironanchor.landsome.data.CatalogEntry
+import com.ironanchor.landsome.data.CloudListingSyncResult
+import com.ironanchor.landsome.data.CloudListingsGateway
+import com.ironanchor.landsome.data.CloudMutationResult
 import com.ironanchor.landsome.data.EmailAuthOutcome
 import com.ironanchor.landsome.data.EmailAuthService
+import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.LISTINGS_PAGE_SIZE
 import com.ironanchor.landsome.data.Listing
 import com.ironanchor.landsome.data.ListingDetails
@@ -21,6 +25,7 @@ import com.ironanchor.landsome.data.ListingFilters
 import com.ironanchor.landsome.data.ListingReportRecord
 import com.ironanchor.landsome.data.ListingsRepository
 import com.ironanchor.landsome.data.LocalPhotoManager
+import com.ironanchor.landsome.data.NoOpCloudListingsGateway
 import com.ironanchor.landsome.data.PasswordResetOutcome
 import com.ironanchor.landsome.data.SellerContactInfo
 import com.ironanchor.landsome.data.SellerListingDraft
@@ -82,6 +87,7 @@ data class LandsomeUiState(
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isRefreshingUpdates: Boolean = false,
+    val isSavingListing: Boolean = false,
     val error: String? = null,
     val remoteListings: List<Listing> = emptyList(),
     val allLocalActiveListings: List<Listing> = emptyList(),
@@ -136,6 +142,7 @@ class LandsomeAppStateHolder(
     private val listingsRepository: ListingsRepository,
     private val workspaceRepository: WorkspaceRepository,
     private val emailAuthService: EmailAuthService? = null,
+    private val cloudListingsGateway: CloudListingsGateway = NoOpCloudListingsGateway(),
 ) : ViewModel() {
 
     private var accountsMap: MutableMap<String, AccountWorkspaceData> = mutableMapOf()
@@ -279,9 +286,14 @@ class LandsomeAppStateHolder(
                         displayName = result.displayName,
                         username = result.email,
                         authProvider = AuthProvider.SUPABASE_EMAIL,
+                        avatarUrl = result.avatarUrl,
+                        accessToken = result.accessToken,
+                        refreshToken = result.refreshToken,
+                        expiresAtEpochSec = result.expiresAtEpochSec,
                     ),
                     banner = "Welcome back, ${result.displayName}!",
                 )
+                syncMyListingsFromCloud()
                 null
             }
             is EmailAuthOutcome.ConfirmationRequired -> result.message
@@ -304,9 +316,14 @@ class LandsomeAppStateHolder(
                         displayName = result.displayName,
                         username = result.email,
                         authProvider = AuthProvider.SUPABASE_EMAIL,
+                        avatarUrl = result.avatarUrl,
+                        accessToken = result.accessToken,
+                        refreshToken = result.refreshToken,
+                        expiresAtEpochSec = result.expiresAtEpochSec,
                     ),
                     banner = "Account created! Welcome, ${result.displayName}.",
                 )
+                syncMyListingsFromCloud()
                 Pair(true, null)
             }
             is EmailAuthOutcome.ConfirmationRequired -> {
@@ -327,6 +344,43 @@ class LandsomeAppStateHolder(
         return outcome
     }
 
+    suspend fun signInWithGoogleOutcome(outcome: GoogleSignInOutcome.Success): String? {
+        val service = emailAuthService
+        if (service == null) {
+            signInWithGoogleAccount(outcome.displayName, outcome.email, outcome.avatarUrl)
+            return null
+        }
+        return when (
+            val cloudAuth = service.signInWithGoogleIdToken(
+                idToken = outcome.idToken,
+                rawNonce = outcome.rawNonce,
+                fallbackDisplayName = outcome.displayName,
+                fallbackEmail = outcome.email,
+                fallbackAvatarUrl = outcome.avatarUrl,
+            )
+        ) {
+            is EmailAuthOutcome.Success -> {
+                completeSignIn(
+                    UserSession.SignedIn(
+                        userUuid = cloudAuth.userUuid,
+                        displayName = cloudAuth.displayName.ifBlank { outcome.displayName },
+                        username = cloudAuth.email.ifBlank { outcome.email.trim().lowercase() },
+                        authProvider = AuthProvider.GOOGLE,
+                        avatarUrl = cloudAuth.avatarUrl ?: outcome.avatarUrl,
+                        accessToken = cloudAuth.accessToken,
+                        refreshToken = cloudAuth.refreshToken,
+                        expiresAtEpochSec = cloudAuth.expiresAtEpochSec,
+                    ),
+                    banner = "Signed in with Google as ${cloudAuth.displayName.ifBlank { outcome.displayName }}.",
+                )
+                syncMyListingsFromCloud()
+                null
+            }
+            is EmailAuthOutcome.ConfirmationRequired -> cloudAuth.message
+            is EmailAuthOutcome.Error -> cloudAuth.message
+        }
+    }
+
     fun signInWithGoogleAccount(
         displayName: String,
         email: String,
@@ -344,6 +398,73 @@ class LandsomeAppStateHolder(
             ),
             banner = "Signed in with Google as $cleanName.",
         )
+    }
+
+    private suspend fun ensureFreshAccessToken(forceRefresh: Boolean = false): String? {
+        val signedIn = state.session as? UserSession.SignedIn ?: return null
+        val nowSec = Instant.now().epochSecond
+        val currentToken = signedIn.accessToken?.takeIf(String::isNotBlank)
+        val isExpiring = signedIn.expiresAtEpochSec != null && nowSec >= (signedIn.expiresAtEpochSec - 60L)
+        if (!forceRefresh && currentToken != null && !isExpiring) {
+            return currentToken
+        }
+        val refreshToken = signedIn.refreshToken?.takeIf(String::isNotBlank) ?: return currentToken
+        val service = emailAuthService ?: return currentToken
+        return when (val refreshed = service.refreshSession(refreshToken)) {
+            is EmailAuthOutcome.Success -> {
+                val nextToken = refreshed.accessToken?.takeIf(String::isNotBlank) ?: currentToken
+                val updatedSession = signedIn.copy(
+                    accessToken = nextToken,
+                    refreshToken = refreshed.refreshToken?.takeIf(String::isNotBlank) ?: signedIn.refreshToken,
+                    expiresAtEpochSec = refreshed.expiresAtEpochSec ?: signedIn.expiresAtEpochSec,
+                )
+                state = state.copy(session = updatedSession)
+                persistWorkspace()
+                nextToken
+            }
+            else -> if (forceRefresh) null else currentToken
+        }
+    }
+
+    private suspend fun hydrateRemoteListingPhotos(listings: List<Listing>): List<Listing> {
+        if (listings.isEmpty() || cloudListingsGateway is NoOpCloudListingsGateway) return listings
+        val photoMap = runCatching {
+            cloudListingsGateway.fetchPublicPhotosByListingIds(listings.map(Listing::id))
+        }.getOrDefault(emptyMap())
+        if (photoMap.isEmpty()) return listings
+        return listings.map { listing ->
+            val urls = photoMap[listing.id]
+            if (urls.isNullOrEmpty()) {
+                listing
+            } else {
+                listing.copy(
+                    localPhotoPaths = urls,
+                    photoCount = urls.size.coerceAtLeast(listing.photoCount),
+                )
+            }
+        }
+    }
+
+    private suspend fun syncMyListingsFromCloud() {
+        if (cloudListingsGateway is NoOpCloudListingsGateway) return
+        val signedIn = state.session as? UserSession.SignedIn ?: return
+        val token = ensureFreshAccessToken() ?: return
+        val cloudListings = runCatching {
+            cloudListingsGateway.fetchMyListings(
+                ownerUuid = signedIn.userUuid,
+                fallbackDisplayName = signedIn.displayName,
+                accessToken = token,
+            )
+        }.getOrNull() ?: return
+
+        val cloudIds = cloudListings.mapTo(mutableSetOf()) { it.id }
+        val localOnlyDrafts = state.sellerListings.filter {
+            it.id !in cloudIds && it.status == "draft"
+        }
+        val merged = (cloudListings + localOnlyDrafts).sortedByDescending { it.updatedAt }
+        state = state.copy(sellerListings = merged)
+        persistWorkspace()
+        state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
     }
 
     private fun completeSignIn(signedIn: UserSession.SignedIn, banner: String) {
@@ -607,16 +728,18 @@ class LandsomeAppStateHolder(
             val remoteBarangays = listingsRepository.getBarangays()
             val mergedBarangays = BaybayBarangays.mergeWithRemote(remoteBarangays)
             val landTypes = listingsRepository.getLandTypes()
-            val listings = listingsRepository.getListings(state.filters.copy(offset = 0))
+            val rawListings = listingsRepository.getListings(state.filters.copy(offset = 0))
+            val hydratedListings = hydrateRemoteListingPhotos(rawListings)
             state = state.copy(
                 isLoading = false,
-                remoteListings = listings,
+                remoteListings = hydratedListings,
                 barangays = mergedBarangays,
                 landTypes = landTypes,
                 filters = state.filters.copy(offset = 0),
             )
             hasLoadedCatalog = true
-            syncSubscribedBarangayAlerts(listings, mergedBarangays, notifyIfNone = false)
+            syncMyListingsFromCloud()
+            syncSubscribedBarangayAlerts(hydratedListings, mergedBarangays, notifyIfNone = false)
         } catch (cancelled: CancellationException) {
             state = state.copy(isLoading = false)
             throw cancelled
@@ -629,8 +752,10 @@ class LandsomeAppStateHolder(
         if (!state.isSignedIn) return
         state = state.copy(isRefreshingUpdates = true)
         try {
-            val freshListings = listingsRepository.getListings(ListingFilters(offset = 0))
+            val rawListings = listingsRepository.getListings(ListingFilters(offset = 0))
+            val freshListings = hydrateRemoteListingPhotos(rawListings)
             state = state.copy(remoteListings = freshListings, isRefreshingUpdates = false)
+            syncMyListingsFromCloud()
             syncSubscribedBarangayAlerts(freshListings, state.barangays, notifyIfNone = true)
         } catch (cancelled: CancellationException) {
             state = state.copy(isRefreshingUpdates = false)
@@ -758,7 +883,8 @@ class LandsomeAppStateHolder(
         val resetFilters = filters.copy(offset = 0)
         state = state.copy(isLoading = true, error = null, filters = resetFilters)
         try {
-            val listings = listingsRepository.getListings(resetFilters)
+            val rawListings = listingsRepository.getListings(resetFilters)
+            val listings = hydrateRemoteListingPhotos(rawListings)
             state = state.copy(isLoading = false, remoteListings = listings)
         } catch (cancelled: CancellationException) {
             state = state.copy(isLoading = false)
@@ -773,7 +899,8 @@ class LandsomeAppStateHolder(
         state = state.copy(isLoadingMore = true, error = null)
         val nextOffset = state.remoteListings.size
         try {
-            val nextPage = listingsRepository.getListings(state.filters.copy(offset = nextOffset))
+            val rawNextPage = listingsRepository.getListings(state.filters.copy(offset = nextOffset))
+            val nextPage = hydrateRemoteListingPhotos(rawNextPage)
             state = state.copy(
                 isLoadingMore = false,
                 remoteListings = state.remoteListings + nextPage,
@@ -805,8 +932,43 @@ class LandsomeAppStateHolder(
             detailError = null,
         )
         try {
-            val details = listingsRepository.getListingDetails(listingId)
-            state = state.copy(detail = details, isDetailLoading = false)
+            val baseDetails = listingsRepository.getListingDetails(listingId)
+            val photoUrls = if (cloudListingsGateway !is NoOpCloudListingsGateway) {
+                runCatching {
+                    cloudListingsGateway.fetchPublicPhotosByListingIds(listOf(listingId))[listingId].orEmpty()
+                }.getOrDefault(emptyList())
+            } else {
+                emptyList()
+            }
+            val cloudPrivate = if (state.isSignedIn && cloudListingsGateway !is NoOpCloudListingsGateway) {
+                val token = ensureFreshAccessToken()
+                if (!token.isNullOrBlank()) {
+                    runCatching {
+                        cloudListingsGateway.fetchListingPrivateDetails(listingId, token)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            val mergedListing = baseDetails.listing.copy(
+                localPhotoPaths = if (photoUrls.isNotEmpty()) photoUrls else baseDetails.listing.localPhotoPaths,
+                photoCount = photoUrls.size.coerceAtLeast(baseDetails.photos.size).coerceAtLeast(baseDetails.listing.photoCount),
+                sellerDisplayName = cloudPrivate?.sellerDisplayName ?: baseDetails.listing.sellerDisplayName,
+                sellerPhone = cloudPrivate?.sellerPhone ?: baseDetails.listing.sellerPhone,
+                sellerMessenger = cloudPrivate?.sellerMessenger ?: baseDetails.listing.sellerMessenger,
+            )
+            val mergedDetails = baseDetails.copy(
+                listing = mergedListing,
+                description = cloudPrivate?.description ?: baseDetails.description,
+                roadAccess = cloudPrivate?.roadAccess ?: baseDetails.roadAccess,
+                waterSource = cloudPrivate?.waterSource ?: baseDetails.waterSource,
+                hasElectricity = cloudPrivate?.hasElectricity ?: baseDetails.hasElectricity,
+                terrain = cloudPrivate?.terrain ?: baseDetails.terrain,
+                cropsOrTrees = cloudPrivate?.cropsOrTrees ?: baseDetails.cropsOrTrees,
+            )
+            state = state.copy(detail = mergedDetails, isDetailLoading = false)
         } catch (cancelled: CancellationException) {
             state = state.copy(isDetailLoading = false)
             throw cancelled
@@ -973,16 +1135,18 @@ class LandsomeAppStateHolder(
         state = state.copy(isEditorOpen = false, editingSellerListingId = null)
     }
 
-    fun saveSellerListing(draft: SellerListingDraft, publish: Boolean): String? {
+    suspend fun saveSellerListing(draft: SellerListingDraft, publish: Boolean): String? {
         val signedIn = state.session as? UserSession.SignedIn
             ?: return "Sign in to save a listing."
         val cleanedContact = SellerContactInfo(
             phoneNumber = draft.contact.phoneNumber.trim(),
             facebookOrMessenger = draft.contact.facebookOrMessenger.trim(),
         )
+        val resolvedBarangayId = resolveServerBarangayId(draft.barangayId)
         val normalized = draft.copy(
             ownerUuid = signedIn.userUuid,
             ownerDisplayName = signedIn.displayName,
+            barangayId = resolvedBarangayId,
             contact = cleanedContact,
             status = if (publish) "active" else "draft",
             verificationStatus = if (draft.documentStatus != "Not submitted") "pending" else "unverified",
@@ -991,11 +1155,38 @@ class LandsomeAppStateHolder(
         if (publish && !normalized.canPublish()) {
             return "To publish as Active, enter Title, Sale/Rent, valid Price, Area, Barangay, Land Type, pin the Map Location, add at least 1 land photo, and provide a Phone or Facebook/Messenger contact."
         }
-        val existingIndex = state.sellerListings.indexOfFirst { it.id == normalized.id }
-        val updatedListings = if (existingIndex >= 0) {
-            state.sellerListings.toMutableList().apply { set(existingIndex, normalized) }
+
+        val finalDraft = if (cloudListingsGateway !is NoOpCloudListingsGateway) {
+            state = state.copy(isSavingListing = true)
+            try {
+                var token = ensureFreshAccessToken()
+                if (token.isNullOrBlank()) {
+                    return "Your account is not signed into Landsome cloud yet. Please sign out and sign in again to publish across devices."
+                }
+                var syncResult = cloudListingsGateway.upsertListing(normalized, publish, token)
+                if (syncResult is CloudListingSyncResult.Failure && syncResult.isAuthError) {
+                    val refreshed = ensureFreshAccessToken(forceRefresh = true)
+                    if (!refreshed.isNullOrBlank()) {
+                        token = refreshed
+                        syncResult = cloudListingsGateway.upsertListing(normalized, publish, token)
+                    }
+                }
+                when (syncResult) {
+                    is CloudListingSyncResult.Success -> syncResult.syncedDraft
+                    is CloudListingSyncResult.Failure -> return syncResult.message
+                }
+            } finally {
+                state = state.copy(isSavingListing = false)
+            }
         } else {
-            listOf(normalized) + state.sellerListings
+            normalized
+        }
+
+        val existingIndex = state.sellerListings.indexOfFirst { it.id == finalDraft.id }
+        val updatedListings = if (existingIndex >= 0) {
+            state.sellerListings.toMutableList().apply { set(existingIndex, finalDraft) }
+        } else {
+            listOf(finalDraft) + state.sellerListings
         }
         val updatedDefaultContact = if (cleanedContact.hasAnyContact() && !state.defaultSellerContact.hasAnyContact()) {
             cleanedContact
@@ -1005,24 +1196,24 @@ class LandsomeAppStateHolder(
 
         val notif = if (publish) {
             WorkspaceNotification(
-                title = "Published: ${normalized.title}",
-                summary = if (normalized.verificationStatus == "pending") {
+                title = "Published: ${finalDraft.title}",
+                summary = if (finalDraft.verificationStatus == "pending") {
                     "Documents queued for moderator review · Tap to view your listing."
                 } else {
                     "Your listing is live on the Baybay map · Tap to view details."
                 },
                 category = "listing",
                 isRead = false,
-                listingId = normalized.id,
-                barangayId = normalized.barangayId,
+                listingId = finalDraft.id,
+                barangayId = finalDraft.barangayId,
             )
         } else {
             WorkspaceNotification(
-                title = "Draft saved: ${normalized.title.ifBlank { "Untitled draft" }}",
+                title = "Draft saved: ${finalDraft.title.ifBlank { "Untitled draft" }}",
                 summary = "Tap to finish editing and publish your parcel.",
                 category = "listing",
                 isRead = false,
-                listingId = normalized.id,
+                listingId = finalDraft.id,
                 openDraftEditor = true,
             )
         }
@@ -1033,23 +1224,56 @@ class LandsomeAppStateHolder(
             notifications = listOf(notif) + state.notifications,
             isEditorOpen = false,
             editingSellerListingId = null,
-            snackbarNotice = nextNotice(if (publish) "Listing published!" else "Saved as draft."),
+            snackbarNotice = nextNotice(if (publish) "Listing published to Landsome!" else "Saved as draft."),
         )
         persistWorkspace()
         state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
+        if (cloudListingsGateway !is NoOpCloudListingsGateway) {
+            runCatching { refreshRemoteListingsSilently() }
+        }
         return null
     }
 
-    fun toggleSellerListingStatus(listingId: String): String? {
+    private fun resolveServerBarangayId(barangayId: String?): String? {
+        if (barangayId.isNullOrBlank()) return null
+        if (runCatching { UUID.fromString(barangayId.trim()) }.isSuccess) return barangayId.trim()
+        val fallbackName = BaybayBarangays.defaultCatalog().firstOrNull { it.id == barangayId }?.name
+            ?: return barangayId
+        return state.barangays.firstOrNull { it.name.equals(fallbackName, ignoreCase = true) }?.id ?: barangayId
+    }
+
+    private suspend fun refreshRemoteListingsSilently() {
+        val raw = listingsRepository.getListings(state.filters.copy(offset = 0))
+        val hydrated = hydrateRemoteListingPhotos(raw)
+        state = state.copy(remoteListings = hydrated)
+    }
+
+    suspend fun toggleSellerListingStatus(listingId: String): String? {
+        val signedIn = state.session as? UserSession.SignedIn ?: return "Sign in to update listing status."
         val target = state.sellerListings.firstOrNull { it.id == listingId } ?: return "Listing not found."
         val wantsActive = target.status != "active"
         if (wantsActive && !target.canPublish()) {
             return "Complete required fields, add a land photo, pin the map location, and include seller contact info before publishing."
         }
+        val nextStatus = if (wantsActive) "active" else "draft"
+        if (cloudListingsGateway !is NoOpCloudListingsGateway) {
+            val token = ensureFreshAccessToken()
+                ?: return "Please sign out and sign in again to sync listing status."
+            var result = cloudListingsGateway.setListingStatus(listingId, signedIn.userUuid, nextStatus, token)
+            if (result is CloudMutationResult.Failure && result.isAuthError) {
+                val refreshed = ensureFreshAccessToken(forceRefresh = true)
+                if (!refreshed.isNullOrBlank()) {
+                    result = cloudListingsGateway.setListingStatus(listingId, signedIn.userUuid, nextStatus, refreshed)
+                }
+            }
+            if (result is CloudMutationResult.Failure) {
+                return result.message
+            }
+        }
         val updated = state.sellerListings.map {
             if (it.id == listingId) {
                 it.copy(
-                    status = if (wantsActive) "active" else "draft",
+                    status = nextStatus,
                     updatedAt = Instant.now().toString(),
                 )
             } else {
@@ -1062,14 +1286,39 @@ class LandsomeAppStateHolder(
         )
         persistWorkspace()
         state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
+        if (cloudListingsGateway !is NoOpCloudListingsGateway) {
+            runCatching { refreshRemoteListingsSilently() }
+        }
         return null
     }
 
-    fun deleteSellerListing(listingId: String) {
+    suspend fun deleteSellerListing(listingId: String) {
+        val signedIn = state.session as? UserSession.SignedIn
         val target = state.sellerListings.firstOrNull { it.id == listingId }
-        target?.localPhotoPaths?.forEach(LocalPhotoManager::deletePhotoFile)
+        if (signedIn != null && cloudListingsGateway !is NoOpCloudListingsGateway) {
+            val token = ensureFreshAccessToken()
+            if (!token.isNullOrBlank()) {
+                var result = cloudListingsGateway.archiveListing(listingId, signedIn.userUuid, token)
+                if (result is CloudMutationResult.Failure && result.isAuthError) {
+                    val refreshed = ensureFreshAccessToken(forceRefresh = true)
+                    if (!refreshed.isNullOrBlank()) {
+                        result = cloudListingsGateway.archiveListing(listingId, signedIn.userUuid, refreshed)
+                    }
+                }
+                if (result is CloudMutationResult.Failure) {
+                    state = state.copy(snackbarNotice = nextNotice(result.message))
+                    return
+                }
+            }
+        }
+        target?.localPhotoPaths?.forEach { path ->
+            if (!path.startsWith("http://", ignoreCase = true) && !path.startsWith("https://", ignoreCase = true)) {
+                LocalPhotoManager.deletePhotoFile(path)
+            }
+        }
         state = state.copy(
             sellerListings = state.sellerListings.filterNot { it.id == listingId },
+            remoteListings = state.remoteListings.filterNot { it.id == listingId },
             favoriteListingIds = state.favoriteListingIds - listingId,
             selectedCompareIds = state.selectedCompareIds - listingId,
             notifications = state.notifications.filterNot { it.listingId == listingId },

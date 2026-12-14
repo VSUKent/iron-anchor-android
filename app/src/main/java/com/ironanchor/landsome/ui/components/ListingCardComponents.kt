@@ -135,7 +135,13 @@ fun LandPhotoFrame(
     localPhotoPaths: List<String> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
-    val existingFiles = localPhotoPaths.map(::File).filter(File::exists)
+    val photoModels: List<Any> = localPhotoPaths.mapNotNull { path ->
+        when {
+            path.startsWith("https://", ignoreCase = true) ||
+                path.startsWith("http://", ignoreCase = true) -> path
+            else -> File(path).takeIf(File::exists)
+        }
+    }
 
     Box(
         modifier = modifier
@@ -151,28 +157,28 @@ fun LandPhotoFrame(
                 ),
             ),
     ) {
-        if (existingFiles.isNotEmpty()) {
-            val pagerState = rememberPagerState(pageCount = { existingFiles.size })
+        if (photoModels.isNotEmpty()) {
+            val pagerState = rememberPagerState(pageCount = { photoModels.size })
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 AsyncImage(
-                    model = existingFiles[page],
+                    model = photoModels[page],
                     contentDescription = "$title photo ${page + 1}",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
 
-            if (existingFiles.size > 1) {
+            if (photoModels.size > 1) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    repeat(existingFiles.size) { index ->
+                    repeat(photoModels.size) { index ->
                         val active = pagerState.currentPage == index
                         Box(
                             modifier = Modifier
@@ -233,7 +239,7 @@ fun LandPhotoFrame(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                 )
             }
-            val displayCount = existingFiles.size.takeIf { it > 0 } ?: photoCount
+            val displayCount = photoModels.size.takeIf { it > 0 } ?: photoCount
             Surface(
                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                 shape = RoundedCornerShape(999.dp),

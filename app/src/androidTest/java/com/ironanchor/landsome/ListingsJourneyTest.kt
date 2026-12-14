@@ -12,11 +12,17 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.ironanchor.landsome.data.ApiException
 import com.ironanchor.landsome.data.CatalogEntry
+import com.ironanchor.landsome.data.CloudListingsGatewayProvider
+import com.ironanchor.landsome.data.EmailAuthOutcome
+import com.ironanchor.landsome.data.EmailAuthService
+import com.ironanchor.landsome.data.EmailAuthServiceProvider
 import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.HttpListingsRepository
 import com.ironanchor.landsome.data.InMemoryWorkspaceRepository
 import com.ironanchor.landsome.data.Listing
 import com.ironanchor.landsome.data.ListingDetails
+import com.ironanchor.landsome.data.NoOpCloudListingsGateway
+import com.ironanchor.landsome.data.PasswordResetOutcome
 import com.ironanchor.landsome.data.ListingFilters
 import com.ironanchor.landsome.data.ListingsRepository
 import com.ironanchor.landsome.data.ListingsRepositoryProvider
@@ -46,12 +52,38 @@ class ListingsJourneyTest {
     init {
         ListingsRepositoryProvider.instrumentationOverride = repository
         WorkspaceRepositoryProvider.instrumentationOverride = workspace
+        CloudListingsGatewayProvider.instrumentationOverride = NoOpCloudListingsGateway()
+        EmailAuthServiceProvider.instrumentationOverride = object : EmailAuthService {
+            override suspend fun signIn(email: String, password: String): EmailAuthOutcome =
+                EmailAuthOutcome.Success("11111111-1111-4111-8111-000000000099", "Kent Aseo", email, "test-jwt")
+
+            override suspend fun signUp(email: String, password: String, displayName: String): EmailAuthOutcome =
+                EmailAuthOutcome.Success("11111111-1111-4111-8111-000000000099", displayName, email, "test-jwt")
+
+            override suspend fun sendPasswordReset(email: String): PasswordResetOutcome =
+                PasswordResetOutcome.Sent("Sent")
+
+            override suspend fun signInWithGoogleIdToken(
+                idToken: String,
+                rawNonce: String,
+                fallbackDisplayName: String,
+                fallbackEmail: String,
+                fallbackAvatarUrl: String?,
+            ): EmailAuthOutcome = EmailAuthOutcome.Success(
+                userUuid = "11111111-1111-4111-8111-000000000099",
+                displayName = fallbackDisplayName,
+                email = fallbackEmail,
+                accessToken = "test-jwt",
+                avatarUrl = fallbackAvatarUrl,
+            )
+        }
         GoogleSignInTestHook.invokerOverride = {
             GoogleSignInOutcome.Success(
                 displayName = "Kent Aseo",
                 email = "kentaseo073@gmail.com",
                 avatarUrl = null,
                 idToken = "test-token",
+                rawNonce = "test-nonce",
             )
         }
     }
@@ -63,6 +95,8 @@ class ListingsJourneyTest {
     fun clearRepositoryOverride() {
         ListingsRepositoryProvider.instrumentationOverride = null
         WorkspaceRepositoryProvider.instrumentationOverride = null
+        CloudListingsGatewayProvider.instrumentationOverride = null
+        EmailAuthServiceProvider.instrumentationOverride = null
         GoogleSignInTestHook.invokerOverride = null
     }
 

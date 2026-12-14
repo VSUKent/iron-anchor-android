@@ -140,7 +140,7 @@ fun BuyerHomeTab(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "Baybay City Land Feed",
                                         style = MaterialTheme.typography.headlineSmall,
@@ -152,8 +152,16 @@ fun BuyerHomeTab(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
-                                TextButton(onClick = onOpenSearch) {
-                                    Text("Filter / Map")
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    TextButton(
+                                        onClick = onRetry,
+                                        modifier = Modifier.testTag("feed-refresh-button"),
+                                    ) {
+                                        Text("Refresh")
+                                    }
+                                    TextButton(onClick = onOpenSearch) {
+                                        Text("Filter / Map")
+                                    }
                                 }
                             }
                         }

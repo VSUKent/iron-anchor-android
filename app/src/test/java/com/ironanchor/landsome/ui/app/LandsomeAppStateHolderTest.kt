@@ -3,8 +3,13 @@ package com.ironanchor.landsome.ui.app
 import com.ironanchor.landsome.data.AppMode
 import com.ironanchor.landsome.data.AuthProvider
 import com.ironanchor.landsome.data.CatalogEntry
+import com.ironanchor.landsome.data.CloudListingSyncResult
+import com.ironanchor.landsome.data.CloudListingsGateway
+import com.ironanchor.landsome.data.CloudMutationResult
+import com.ironanchor.landsome.data.CloudPrivateDetails
 import com.ironanchor.landsome.data.EmailAuthOutcome
 import com.ironanchor.landsome.data.EmailAuthService
+import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.InMemoryWorkspaceRepository
 import com.ironanchor.landsome.data.Listing
 import com.ironanchor.landsome.data.ListingDetails
@@ -259,6 +264,83 @@ class LandsomeAppStateHolderTest {
         assertEquals(coarsenCoordinate(10.678912), saved.publicLatitude)
         assertEquals(coarsenCoordinate(124.801234), saved.publicLongitude)
     }
+
+    @Test
+    fun googleSignInExchangesTokenAndSyncsListingsAndContactAcrossDevices() = runBlocking {
+        val cloud = FakeCloudListingsGateway()
+        val auth = FakeEmailAuthService()
+        val remoteRepo = MutableStubListingsRepository()
+
+        // Device A signs in with Google, gets real Supabase JWT, and publishes a listing
+        val deviceA = LandsomeAppStateHolder(remoteRepo, InMemoryWorkspaceRepository(), auth, cloud)
+        deviceA.completeOnboarding()
+        val signInErr = deviceA.signInWithGoogleOutcome(
+            GoogleSignInOutcome.Success(
+                displayName = "Kent Aseo",
+                email = "kent@gmail.com",
+                avatarUrl = null,
+                idToken = "google-id-token",
+                rawNonce = "raw-nonce-123",
+            ),
+        )
+        assertNull(signInErr)
+        val sessionA = deviceA.state.session as UserSession.SignedIn
+        assertEquals("cloud-google-uid-1", sessionA.userUuid)
+        assertEquals("jwt-google-1", sessionA.accessToken)
+        assertEquals("raw-nonce-123", auth.lastGoogleNonce)
+
+        deviceA.chooseMode(AppMode.SELLER)
+        deviceA.loadCatalogAndListings()
+        val draft = SellerListingDraft(
+            id = "33333333-3333-4333-8333-000000000001",
+            ownerUuid = sessionA.userUuid,
+            ownerDisplayName = "Kent Aseo",
+            title = "Cross-Device Seaside Lot",
+            transactionType = "sale",
+            price = "2500000",
+            areaValue = "500",
+            areaUnit = "square_meter",
+            barangayId = BRGY_1.id,
+            landTypeId = TYPE_1.id,
+            description = "Clean titled lot near Baybay coast",
+            localPhotoPaths = listOf("/tmp/seaside.jpg"),
+            exactLatitude = 10.678,
+            exactLongitude = 124.801,
+            contact = SellerContactInfo("09175551234", "m.me/kentaseo"),
+        )
+        assertNull(deviceA.saveSellerListing(draft, publish = true))
+        assertEquals(1, cloud.upserted.size)
+        // Simulate server public_listing_search now returning the newly published listing
+        remoteRepo.extraListings += draft.toListing().copy(
+            sellerDisplayName = null,
+            sellerPhone = null,
+            sellerMessenger = null,
+            localPhotoPaths = emptyList(),
+            isLocalListing = false,
+        )
+
+        // Device B signs in with a completely different account and opens Device A's listing
+        val deviceB = LandsomeAppStateHolder(remoteRepo, InMemoryWorkspaceRepository(), auth, cloud)
+        deviceB.completeOnboarding()
+        assertNull(deviceB.signInWithEmail("buyer2@baybay.ph", "secret123"))
+        deviceB.chooseMode(AppMode.BUYER)
+        deviceB.loadCatalogAndListings()
+
+        val cardOnB = deviceB.state.allFeedListings.firstOrNull { it.id == draft.id }
+        assertNotNull(cardOnB)
+        assertEquals(
+            listOf("https://shratujcskhkkxjtskrh.supabase.co/storage/v1/object/public/listing-photos/${draft.id}/photo_0.jpg"),
+            cardOnB!!.localPhotoPaths,
+        )
+
+        deviceB.openDetails(draft.id)
+        val detailOnB = deviceB.state.detail
+        assertNotNull(detailOnB)
+        assertEquals("Clean titled lot near Baybay coast", detailOnB!!.description)
+        assertEquals("Kent Aseo", detailOnB.listing.sellerDisplayName)
+        assertEquals("09175551234", detailOnB.listing.sellerPhone)
+        assertEquals("m.me/kentaseo", detailOnB.listing.sellerMessenger)
+    }
 }
 
 private val BRGY_1 = CatalogEntry("11111111-1111-4111-8111-000000000001", "Guadalupe")
@@ -313,23 +395,115 @@ private class StubListingsRepository : ListingsRepository {
 
 private class FakeEmailAuthService : EmailAuthService {
     var lastResetEmail: String? = null
+    var lastGoogleNonce: String? = null
 
     override suspend fun signIn(email: String, password: String): EmailAuthOutcome =
         EmailAuthOutcome.Success(
-            userUuid = "email-user-1",
+            userUuid = "11111111-1111-4111-8111-000000000022",
             displayName = "Maria Cruz",
             email = email,
+            accessToken = "jwt-email-1",
+            refreshToken = "refresh-email-1",
+            expiresAtEpochSec = 4_000_000_000L,
         )
 
     override suspend fun signUp(email: String, password: String, displayName: String): EmailAuthOutcome =
         EmailAuthOutcome.Success(
-            userUuid = "email-user-1",
+            userUuid = "11111111-1111-4111-8111-000000000022",
             displayName = displayName,
             email = email,
+            accessToken = "jwt-email-1",
+            refreshToken = "refresh-email-1",
+            expiresAtEpochSec = 4_000_000_000L,
         )
 
     override suspend fun sendPasswordReset(email: String): PasswordResetOutcome {
         lastResetEmail = email
         return PasswordResetOutcome.Sent("Reset email sent to $email")
     }
+
+    override suspend fun signInWithGoogleIdToken(
+        idToken: String,
+        rawNonce: String,
+        fallbackDisplayName: String,
+        fallbackEmail: String,
+        fallbackAvatarUrl: String?,
+    ): EmailAuthOutcome {
+        lastGoogleNonce = rawNonce
+        return EmailAuthOutcome.Success(
+            userUuid = "cloud-google-uid-1",
+            displayName = fallbackDisplayName,
+            email = fallbackEmail,
+            accessToken = "jwt-google-1",
+            refreshToken = "refresh-google-1",
+            expiresAtEpochSec = 4_000_000_000L,
+            avatarUrl = fallbackAvatarUrl,
+        )
+    }
+}
+
+private class MutableStubListingsRepository : ListingsRepository {
+    val extraListings = mutableListOf<Listing>()
+    override suspend fun getBarangays(): List<CatalogEntry> = listOf(BRGY_1)
+    override suspend fun getLandTypes(): List<CatalogEntry> = listOf(TYPE_1)
+    override suspend fun getListings(filters: ListingFilters): List<Listing> =
+        extraListings + listOf(REMOTE_LISTING_1, REMOTE_LISTING_2)
+
+    override suspend fun getListingDetails(listingId: String): ListingDetails {
+        val listing = (extraListings + listOf(REMOTE_LISTING_1, REMOTE_LISTING_2)).first { it.id == listingId }
+        return ListingDetails(listing, emptyList(), null, null, null, null, null, null)
+    }
+}
+
+private class FakeCloudListingsGateway : CloudListingsGateway {
+    val upserted = mutableListOf<SellerListingDraft>()
+
+    override suspend fun fetchPublicPhotosByListingIds(listingIds: List<String>): Map<String, List<String>> =
+        upserted.filter { it.id in listingIds }.associate { it.id to it.localPhotoPaths }
+
+    override suspend fun fetchListingPrivateDetails(listingId: String, accessToken: String): CloudPrivateDetails? {
+        val draft = upserted.firstOrNull { it.id == listingId } ?: return null
+        return CloudPrivateDetails(
+            description = draft.description,
+            sellerDisplayName = draft.ownerDisplayName,
+            sellerPhone = draft.contact.phoneNumber,
+            sellerMessenger = draft.contact.facebookOrMessenger,
+        )
+    }
+
+    override suspend fun fetchMyListings(
+        ownerUuid: String,
+        fallbackDisplayName: String,
+        accessToken: String,
+    ): List<SellerListingDraft> = upserted.filter { it.ownerUuid == ownerUuid }
+
+    override suspend fun upsertListing(
+        draft: SellerListingDraft,
+        publish: Boolean,
+        accessToken: String,
+    ): CloudListingSyncResult {
+        val cloudUrls = listOf(
+            "https://shratujcskhkkxjtskrh.supabase.co/storage/v1/object/public/listing-photos/${draft.id}/photo_0.jpg",
+        )
+        val synced = draft.copy(
+            status = if (publish) "active" else "draft",
+            localPhotoPaths = cloudUrls,
+        )
+        upserted.removeAll { it.id == synced.id }
+        upserted += synced
+        return CloudListingSyncResult.Success(synced)
+    }
+
+    override suspend fun setListingStatus(
+        listingId: String,
+        ownerUuid: String,
+        status: String,
+        accessToken: String,
+    ): CloudMutationResult = CloudMutationResult.Success
+
+    override suspend fun archiveListing(
+        listingId: String,
+        ownerUuid: String,
+        accessToken: String,
+    ): CloudMutationResult = CloudMutationResult.Success
 }

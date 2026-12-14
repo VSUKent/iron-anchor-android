@@ -88,12 +88,14 @@ fun SellerMyPostsTab(
     onCreateNew: () -> Unit,
     onEditListing: (String) -> Unit,
     onOpenListing: (String) -> Unit,
-    onToggleStatus: (String) -> String?,
-    onDeleteListing: (String) -> Unit,
+    onToggleStatus: suspend (String) -> String?,
+    onDeleteListing: suspend (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val scope = rememberCoroutineScope()
     var statusFilter by remember { mutableStateOf("all") }
     var actionError by remember { mutableStateOf<String?>(null) }
+    var busyListingId by remember { mutableStateOf<String?>(null) }
 
     val filtered = state.sellerListings.filter {
         statusFilter == "all" || it.status == statusFilter
@@ -310,11 +312,35 @@ fun SellerMyPostsTab(
                                     Text("Edit")
                                 }
                                 TextButton(
-                                    onClick = { actionError = onToggleStatus(draft.id) },
+                                    enabled = busyListingId == null,
+                                    onClick = {
+                                        busyListingId = draft.id
+                                        actionError = null
+                                        scope.launch {
+                                            actionError = onToggleStatus(draft.id)
+                                            busyListingId = null
+                                        }
+                                    },
                                 ) {
-                                    Text(if (draft.status == "active") "Move to draft" else "Publish")
+                                    Text(
+                                        when {
+                                            busyListingId == draft.id -> "Syncing..."
+                                            draft.status == "active" -> "Move to draft"
+                                            else -> "Publish"
+                                        },
+                                    )
                                 }
-                                TextButton(onClick = { onDeleteListing(draft.id) }) {
+                                TextButton(
+                                    enabled = busyListingId == null,
+                                    onClick = {
+                                        busyListingId = draft.id
+                                        actionError = null
+                                        scope.launch {
+                                            onDeleteListing(draft.id)
+                                            busyListingId = null
+                                        }
+                                    },
+                                ) {
                                     Text("Delete", color = MaterialTheme.colorScheme.error)
                                 }
                             }
@@ -609,8 +635,9 @@ fun ListingEditorScreen(
     ownerDisplayName: String,
     barangays: List<CatalogEntry>,
     landTypes: List<CatalogEntry>,
+    isSaving: Boolean = false,
     onCancel: () -> Unit,
-    onSave: (draft: SellerListingDraft, publish: Boolean) -> String?,
+    onSave: suspend (draft: SellerListingDraft, publish: Boolean) -> String?,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -938,7 +965,13 @@ fun ListingEditorScreen(
                             .clip(RoundedCornerShape(12.dp)),
                     ) {
                         AsyncImage(
-                            model = File(path),
+                            model = if (path.startsWith("http://", ignoreCase = true) ||
+                                path.startsWith("https://", ignoreCase = true)
+                            ) {
+                                path
+                            } else {
+                                File(path)
+                            },
                             contentDescription = "Uploaded land photo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
@@ -1075,22 +1108,40 @@ fun ListingEditorScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             OutlinedButton(
-                onClick = { errorMessage = onSave(buildDraft(), false) },
+                enabled = !isSaving,
+                onClick = {
+                    errorMessage = null
+                    scope.launch { errorMessage = onSave(buildDraft(), false) }
+                },
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("editor-save-draft"),
             ) {
-                Text("Save Draft")
+                Text(if (isSaving) "Saving..." else "Save Draft")
             }
             Button(
-                onClick = { errorMessage = onSave(buildDraft(), true) },
+                enabled = !isSaving,
+                onClick = {
+                    errorMessage = null
+                    scope.launch { errorMessage = onSave(buildDraft(), true) }
+                },
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("editor-publish"),
             ) {
-                Text("Publish Active")
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Publishing...")
+                } else {
+                    Text("Publish Active")
+                }
             }
         }
     }

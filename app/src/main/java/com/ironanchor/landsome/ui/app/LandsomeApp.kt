@@ -218,7 +218,7 @@ fun LandsomeApp(
                         onEmailSignIn = stateHolder::signInWithEmail,
                         onEmailSignUp = stateHolder::signUpWithEmail,
                         onSendPasswordReset = stateHolder::sendPasswordResetEmail,
-                        onGoogleSignInSuccess = stateHolder::signInWithGoogleAccount,
+                        onGoogleSignInSuccess = stateHolder::signInWithGoogleOutcome,
                         onContinueAsGuest = stateHolder::continueAsGuest,
                         googleSignInInvoker = GoogleSignInTestHook.invokerOverride,
                     )
@@ -242,6 +242,7 @@ fun LandsomeApp(
                         ownerDisplayName = state.currentDisplayName,
                         barangays = state.barangays,
                         landTypes = state.landTypes,
+                        isSaving = state.isSavingListing,
                         onCancel = stateHolder::closeListingEditor,
                         onSave = stateHolder::saveSellerListing,
                     )
@@ -531,7 +532,7 @@ private fun LandsomeListingDetailScreen(
                 } else {
                     if (!hasPrivateDetails) {
                         Text(
-                            text = "Additional private details for this remote listing require backend session auth (not yet enabled on the live API).",
+                            text = "No additional property notes were added by the seller.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

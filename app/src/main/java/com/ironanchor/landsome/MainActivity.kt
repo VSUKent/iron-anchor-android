@@ -12,6 +12,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.ironanchor.landsome.data.CloudListingsGatewayProvider
 import com.ironanchor.landsome.data.EmailAuthServiceProvider
 import com.ironanchor.landsome.data.ListingsRepositoryProvider
 import com.ironanchor.landsome.data.ThemePreference
@@ -34,6 +35,7 @@ open class MainActivity : ComponentActivity() {
                             listingsRepository = ListingsRepositoryProvider.create(BuildConfig.API_BASE_URL),
                             workspaceRepository = WorkspaceRepositoryProvider.create(applicationContext),
                             emailAuthService = EmailAuthServiceProvider.create(),
+                            cloudListingsGateway = CloudListingsGatewayProvider.create(),
                         ),
                     ) ?: throw IllegalStateException("Could not create LandsomeAppStateHolder.")
                 }
