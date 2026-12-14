@@ -1,11 +1,65 @@
 # Iron Anchor Android Handoff
 
-Status: Listing discovery implemented; live API journey verified on API 26 emulator
-Date: 2026-12-09
+Status: Landsome v3 ready for CSIT 105 LE3 Internal Testing — full v3 UX, Dark/Light/System theme mode, edge-to-edge status-bar insets, per-account isolation, live Google Sign-In & Supabase Auth/Forgot Password, Tarsier mascot onboarding, bottom nav + floating snackbars, maximizable OSMDroid maps, 92 Baybay barangays, Data Privacy account deletion + backup exclusions, and interactive Updates verified and pushed to `main`
+Date: 2026-12-14
 
 ## Current state
 
-The Compose app implements public listing browse → listing detail → back to results. It has a testable repository, a lifecycle-retained `ListingsStateHolder` ViewModel, loading/empty/error/retry states, paging, transaction/location/type/price filters, and a local title filter. Authentication, persistence, maps, and image loading remain out of scope.
+The Compose app implements the full Landsome v3 experience on top of the live public listing API:
+
+- **Eye-Friendly White & Warm Cream Light Theme + Full Dark Mode (`ui/theme/`, `MainActivity.kt`)**: Pure White (`#FFFFFF`) cards on Warm Cream (`#FAF8F3`) pages with zero green backgrounds; v3 Deep Forest (`#135D4B`), Calm Emerald (`#2E8B6E`), and Warm Sandstone (`#C8B58E`) accents. Includes a persistent device-wide **Light / Dark / System** theme toggle (quick Sun/Moon button in the header and Login screen + 3-way selector in Profile), dynamic `SystemBarStyle` edge-to-edge status/navigation bars, and `Modifier.statusBarsPadding()` / `safeDrawingPadding()` so content never overlaps the status bar. Imports Landsome v3 ("Isometric Plots") icons (`ic_brand_landsome`, `ic_map_pin_landsome`, `ic_verified_badge`, adaptive launcher icons) and the 5-pose Leyte Philippine Tarsier mascot kit (`ic_mascot_welcome`, `ic_mascot_search`, `ic_mascot_verified`, `ic_mascot_offline`, `ic_mascot_avatar`).
+- **Tarsier Mascot Onboarding (`ui/onboarding/OnboardingScreen.kt`)**: 3-slide swipeable walkthrough on first launch featuring the slogan *"Find your ground in Baybay."*, Skip/Get Started, and a Replay button in Profile.
+- **Per-Account State Isolation (`data/LocalWorkspaceStore.kt`)**: Workspace data (`activeMode`, `defaultSellerContact`, `favoriteListingIds`, `subscribedBarangayIds`, `sellerListings`, `reports`, `notifications`) is stored per `userUuid` inside `accounts: Map<String, AccountWorkspaceData>` so switching Google or Email accounts never leaks another account's contact details or private data.
+- **Live Google Sign-In & Live Supabase Email/Password + Forgot Password (`data/GoogleAuthManager.kt`, `data/SupabaseAuthManager.kt`, `ui/auth/AuthScreens.kt`)**: Real Android Credential Manager Google Sign-In plus real Supabase Auth REST endpoints (`signup`, `token?grant_type=password`, `recover` redirecting to `https://iron-anchor-web.vercel.app/reset-password`). Public client identifiers (`googleWebClientId`, `supabaseUrl`, `supabasePublishableKey`, `passwordResetRedirectUrl`) are configured in `gradle.properties` (with `local.properties` override support) so cloned release builds work out of the box.
+- **Bottom Navigation & Floating Bottom Snackbars (`ui/components/TopNavBars.kt`, `ui/app/LandsomeApp.kt`)**: Slim theme-aware top brand bar + Material 3 Bottom Navigation Bar (`Home | Saved | Search | Profile` for Buyer; `My Posts | Updates | Profile` for Seller) + floating auto-dismissing bottom `SnackbarHost`.
+- **Maximizable Live OSMDroid Maps & 92 Baybay Barangays (`ui/components/LiveBaybayMap.kt`, `data/BaybayBarangays.kt`)**: Street (OpenStreetMap) + Satellite (Esri World Imagery) maps with fullscreen Maximize / Minimize dialogs in both Buyer Search and Seller Post Land pin picker, backed by all 92 official Baybay City barangays (seeded in live Supabase and merged with local catalog).
+- **Camera & Gallery Photos + Direct Seller Contact (`data/LocalPhotoManager.kt`, `ui/buyer/`, `ui/seller/`)**: Landowners capture photos with Camera or pick from Gallery (`FileProvider`), list **For Sale** or **For Rent** (no lease terminology), and expose Phone / Facebook / Messenger contact directly to signed-in buyers (in-app chat removed).
+- **Interactive Updates Center (`ui/seller/SellerScreens.kt`, `ui/app/LandsomeAppStateHolder.kt`)**: Accessible from Seller's Updates tab and Buyer's top-bar Bell icon (with live unread badge). Supports All/Unread/Barangay Alerts/Listings filters, live "Check now" scan of subscribed Baybay barangays against the API, tap-to-open listing/editor/barangay search, Mark all read, Clear read, and individual Dismiss.
+- **Data Privacy Account Deletion & Backup Exclusions (`ui/buyer/BuyerScreens.kt`, `res/xml/backup_rules.xml`, `res/xml/data_extraction_rules.xml`)**: Profile includes a confirmed Delete Account dialog (type `DELETE`) that permanently erases all local account data and uploaded photo files for that account, signs out cleanly, and links to `https://iron-anchor-web.vercel.app/data-deletion`. `landsome_local_workspace.xml` and `listing_photos/` are explicitly excluded from Android Auto Backup and device-to-device transfer.
+
+## Release Owner & Testing Engineers Handoff (CSIT 105 LE3)
+
+1. **Build the signed release AAB (`Activity 3, Step 2`)**:
+   - Pull the latest `main` of `iron-anchor-android`.
+   - Ensure the team's `android/app/release-key.p12` is present locally and `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_PASSWORD` are configured in `~/.gradle/gradle.properties` (never committed).
+   - Run:
+     ```powershell
+     .\gradlew.bat :app:bundleRelease
+     ```
+   - Locate the signed bundle at `app/build/outputs/bundle/release/app-release.aab` (`applicationId = com.ironanchor.landsome`, `versionCode = 1`, `versionName = "1.0.0"`).
+
+2. **Register Google Play App Signing SHA-1 for Live Google Sign-In**:
+   - The Google Cloud OAuth Consent Screen (`Landsome` project) is **In production**, so any tester Gmail can sign in once the signing certificate SHA-1 is registered.
+   - After uploading `app-release.aab` to Google Play Console, open **Test and release → Setup → App signing**, copy the **App signing key certificate SHA-1** (and also the **Upload key certificate SHA-1** if installing locally signed release APKs).
+   - In Google Cloud Console (`Landsome` project → **Google Auth Platform → Clients → Create client → Android**), add a client for package `com.ironanchor.landsome` with that SHA-1 fingerprint.
+
+3. **Upload to Internal Testing (`Activity 5, Step 6`)**:
+   - In Google Play Console → **Test and release → Testing → Internal testing**, add the instructor (`rod.maniego23@gmail.com`) and tester Gmail list, then upload `app-release.aab`.
+   - Draft Play Console Release Name (pending Friday `2026-12-18 17:00+` `2026-W51` tag cut per `git-guidelines.md`): **`AIA.01.0.003`**.
+   - Ready-to-paste `<en-US>` release notes:
+     ```xml
+     <en-US>
+     Initial Landsome internal testing release for Baybay City land buyers, renters, and landowners.
+     - Live Google Sign-In, Supabase email sign-in, password recovery, and guest browsing.
+     - Buyer & Renter feed, saved listings, searchable 92-barangay filter, and maximizable live street/satellite maps.
+     - Seller & Landlord posting with camera/gallery photo uploads, map pin picker, and direct phone/Messenger contact.
+     - Interactive Updates center, Tarsier mascot onboarding, Light/Dark theme toggle, and Data Privacy account deletion.
+     - Multiple improvements and fixes.
+     - Some optimizations.
+     </en-US>
+     ```
+
+## Local verification (2026-12-14)
+
+- `.\gradlew.bat assembleDebug testDebugUnitTest assembleDebugAndroidTest lintDebug` — **BUILD SUCCESSFUL**.
+- `.\gradlew.bat :app:compileReleaseKotlin :app:lintRelease` — verified cleanly under release compilation and lint.
+- Debug APK built at `app/build/outputs/apk/debug/app-debug.apk`.
+- Unit tests: **23 passed, 0 failed** (`BaybayBarangaysTest`: 2, `ListingApiContractTest`: 8, `LandsomeAppStateHolderTest`: 7, `PriceRangeValidationTest`: 5, `ExampleUnitTest`: 1), including dedicated regressions for cross-account contact isolation, dark/light theme persistence across sign-out and account deletion, onboarding, Forgot Password, and interactive Updates.
+- Instrumentation APK compiled cleanly (`ListingsJourneyTest` updated for Onboarding + Login + Bottom Nav + Map + Seller Editor; `ListingsStatesTest` preserved intact). Run `.\gradlew.bat connectedDebugAndroidTest` once an emulator or device is connected.
+
+## Prior milestone state (2026-12-09)
+
+The prior milestone implemented public listing browse → listing detail → back to results, verified against the live API on API 26 emulator. Authentication, persistence, maps, and image loading were out of scope in that milestone.
 
 ## Baseline build facts
 
