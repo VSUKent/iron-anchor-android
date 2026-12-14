@@ -17,6 +17,13 @@ internal fun listingsSearchPath(filters: ListingFilters): String {
 
 internal fun listingDetailsPath(listingId: String): String = "listings/${listingId.urlEncoded()}"
 
+internal fun compareListingsPath(listingIds: List<String>): String {
+    val distinctIds = listingIds.map(String::trim).filter(String::isNotEmpty).distinct()
+    require(distinctIds.size in 2..4) { "Provide between two and four distinct listing IDs." }
+    val query = distinctIds.joinToString("&") { "listing_uuid=${it.urlEncoded()}" }
+    return "listings/compare?$query"
+}
+
 internal fun normalizeApiBase(value: String): String {
     val base = value.trim().trimEnd('/')
     if (base.isEmpty()) {

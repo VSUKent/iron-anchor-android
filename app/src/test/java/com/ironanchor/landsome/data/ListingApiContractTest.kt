@@ -69,6 +69,26 @@ class ListingApiContractTest {
     }
 
     @Test
+    fun compareListingsRequiresTwoToFourDistinctIds() {
+        assertEquals(
+            "listings/compare?listing_uuid=123e4567-e89b-12d3-a456-426614174000" +
+                "&listing_uuid=123e4567-e89b-12d3-a456-426614174001",
+            compareListingsPath(
+                listOf(
+                    "123e4567-e89b-12d3-a456-426614174000",
+                    "123e4567-e89b-12d3-a456-426614174001",
+                ),
+            ),
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            compareListingsPath(listOf("123e4567-e89b-12d3-a456-426614174000"))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            compareListingsPath(listOf("a", "b", "c", "d", "e"))
+        }
+    }
+
+    @Test
     fun backendErrorEnvelopePreservesOperationCodeAndMessage() {
         assertEquals(
             "IA-502: The data service is temporarily unavailable.",

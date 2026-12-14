@@ -23,6 +23,15 @@ data class Listing(
     val landTypeId: String?,
     val verificationStatus: String?,
     val publishedAt: String?,
+    val publicLatitude: Double? = null,
+    val publicLongitude: Double? = null,
+    val sellerDisplayName: String? = null,
+    val sellerPhone: String? = null,
+    val sellerMessenger: String? = null,
+    val photoCount: Int = 0,
+    val localPhotoPaths: List<String> = emptyList(),
+    val isLocalListing: Boolean = false,
+    val status: String = "active",
 )
 
 data class CatalogEntry(val id: String, val name: String)
@@ -54,6 +63,7 @@ interface ListingsRepository {
     suspend fun getLandTypes(): List<CatalogEntry>
     suspend fun getListings(filters: ListingFilters): List<Listing>
     suspend fun getListingDetails(listingId: String): ListingDetails
+    suspend fun compareListings(listingIds: List<String>): List<Listing> = emptyList()
 }
 
 internal object ListingsRepositoryProvider {
@@ -104,7 +114,7 @@ class HttpListingsRepository internal constructor(
             val photoItems = item.optJSONArray("photos") ?: JSONArray()
             val privateDetails = item.optJSONObject("details")
             ListingDetails(
-                listing = parseListing(item),
+                listing = parseListing(item, photoCountOverride = photoItems.length()),
                 photos = photoItems.map { photo ->
                     ListingPhoto(
                         id = photo.getString("listing_photo_uuid"),
@@ -122,6 +132,10 @@ class HttpListingsRepository internal constructor(
                 cropsOrTrees = privateDetails?.optStringOrNull("crops_or_trees"),
             )
         }
+    }
+
+    override suspend fun compareListings(listingIds: List<String>): List<Listing> = withContext(Dispatchers.IO) {
+        parseResponse { getArray(compareListingsPath(listingIds)).map(::parseListing) }
     }
 
     private fun getArray(path: String): List<JSONObject> {
@@ -171,19 +185,25 @@ class HttpListingsRepository internal constructor(
         }
     }
 
-    private fun parseListing(item: JSONObject) = Listing(
-        id = item.getString("listing_uuid"),
-        title = item.getString("title"),
-        transactionType = item.getString("transaction_type"),
-        price = item.optStringOrNull("price"),
-        pricePeriod = item.optStringOrNull("price_period"),
-        areaValue = item.optStringOrNull("area_value"),
-        areaUnit = item.optStringOrNull("area_unit"),
-        barangayId = item.optStringOrNull("barangay_uuid"),
-        landTypeId = item.optStringOrNull("land_type_uuid"),
-        verificationStatus = item.optStringOrNull("verification_status"),
-        publishedAt = item.optStringOrNull("published_at"),
-    )
+    private fun parseListing(item: JSONObject, photoCountOverride: Int? = null): Listing {
+        val photosArray = item.optJSONArray("photos")
+        return Listing(
+            id = item.getString("listing_uuid"),
+            title = item.getString("title"),
+            transactionType = item.getString("transaction_type"),
+            price = item.optStringOrNull("price"),
+            pricePeriod = item.optStringOrNull("price_period"),
+            areaValue = item.optStringOrNull("area_value"),
+            areaUnit = item.optStringOrNull("area_unit"),
+            barangayId = item.optStringOrNull("barangay_uuid"),
+            landTypeId = item.optStringOrNull("land_type_uuid"),
+            verificationStatus = item.optStringOrNull("verification_status"),
+            publishedAt = item.optStringOrNull("published_at"),
+            publicLatitude = item.optDoubleOrNull("public_latitude"),
+            publicLongitude = item.optDoubleOrNull("public_longitude"),
+            photoCount = photoCountOverride ?: photosArray?.length() ?: 0,
+        )
+    }
 
     private inline fun <T> parseResponse(block: () -> T): T = try {
         block()
@@ -193,6 +213,12 @@ class HttpListingsRepository internal constructor(
 
     private fun JSONObject.optStringOrNull(name: String): String? =
         if (!has(name) || isNull(name)) null else optString(name).takeIf(String::isNotBlank)
+
+    private fun JSONObject.optDoubleOrNull(name: String): Double? {
+        if (!has(name) || isNull(name)) return null
+        val value = optDouble(name, Double.NaN)
+        return if (value.isNaN()) null else value
+    }
 
     private fun InputStream.readUtf8(): String =
         BufferedReader(InputStreamReader(this, Charsets.UTF_8)).use { it.readText() }
