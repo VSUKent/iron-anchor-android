@@ -34,6 +34,9 @@ sealed class UserSession {
         val username: String,
         val authProvider: AuthProvider,
         val avatarUrl: String? = null,
+        val accessToken: String? = null,
+        val refreshToken: String? = null,
+        val expiresAtEpochSec: Long? = null,
     ) : UserSession()
 }
 
@@ -326,6 +329,9 @@ internal object WorkspaceJsonCodec {
             .put("username", session.username)
             .put("authProvider", session.authProvider.name)
             .put("avatarUrl", session.avatarUrl ?: JSONObject.NULL)
+            .put("accessToken", session.accessToken ?: JSONObject.NULL)
+            .put("refreshToken", session.refreshToken ?: JSONObject.NULL)
+            .put("expiresAtEpochSec", session.expiresAtEpochSec ?: JSONObject.NULL)
     }
 
     private fun decodeSession(obj: JSONObject?): UserSession {
@@ -340,7 +346,23 @@ internal object WorkspaceJsonCodec {
                     AuthProvider.valueOf(obj.optString("authProvider"))
                 }.getOrDefault(AuthProvider.SUPABASE_EMAIL)
                 val avatarUrl = obj.optNullableString("avatarUrl")
-                UserSession.SignedIn(userUuid, displayName, username, provider, avatarUrl)
+                val accessToken = obj.optNullableString("accessToken")
+                val refreshToken = obj.optNullableString("refreshToken")
+                val expiresAt = if (obj.has("expiresAtEpochSec") && !obj.isNull("expiresAtEpochSec")) {
+                    obj.optLong("expiresAtEpochSec", 0L).takeIf { it > 0L }
+                } else {
+                    null
+                }
+                UserSession.SignedIn(
+                    userUuid = userUuid,
+                    displayName = displayName,
+                    username = username,
+                    authProvider = provider,
+                    avatarUrl = avatarUrl,
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    expiresAtEpochSec = expiresAt,
+                )
             }
             else -> UserSession.SignedOut
         }

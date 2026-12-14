@@ -31,6 +31,10 @@ val configuredResetRedirectUrl = providers.gradleProperty("passwordResetRedirect
     .orElse(localProps.getProperty("passwordResetRedirectUrl") ?: "https://iron-anchor-web.vercel.app/reset-password")
     .get()
 val escapedResetRedirectUrl = configuredResetRedirectUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+val configuredConfirmRedirectUrl = providers.gradleProperty("emailConfirmRedirectUrl")
+    .orElse(localProps.getProperty("emailConfirmRedirectUrl") ?: "https://iron-anchor-web.vercel.app/confirm-email")
+    .get()
+val escapedConfirmRedirectUrl = configuredConfirmRedirectUrl.replace("\\", "\\\\").replace("\"", "\\\"")
 val releaseStorePassword = providers.gradleProperty("RELEASE_STORE_PASSWORD").orNull
 val releaseKeyPassword = providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
 
@@ -53,6 +57,7 @@ android {
         buildConfigField("String", "SUPABASE_URL", "\"$escapedSupabaseUrl\"")
         buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", "\"$escapedSupabaseKey\"")
         buildConfigField("String", "PASSWORD_RESET_REDIRECT_URL", "\"$escapedResetRedirectUrl\"")
+        buildConfigField("String", "EMAIL_CONFIRM_REDIRECT_URL", "\"$escapedConfirmRedirectUrl\"")
     }
     buildFeatures {
         buildConfig = true
@@ -109,6 +114,7 @@ dependencies {
     implementation(libs.androidx.credentials.play.services)
     implementation(libs.google.identity.googleid)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

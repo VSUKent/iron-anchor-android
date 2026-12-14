@@ -107,7 +107,7 @@ fun LoginScreen(
     onEmailSignIn: suspend (email: String, password: String) -> String?,
     onEmailSignUp: suspend (email: String, password: String, displayName: String) -> Pair<Boolean, String?>,
     onSendPasswordReset: suspend (email: String) -> PasswordResetOutcome,
-    onGoogleSignInSuccess: (displayName: String, email: String, avatarUrl: String?) -> Unit,
+    onGoogleSignInSuccess: suspend (GoogleSignInOutcome.Success) -> String?,
     onContinueAsGuest: () -> Unit,
     modifier: Modifier = Modifier,
     googleSignInInvoker: (suspend () -> GoogleSignInOutcome)? = null,
@@ -209,19 +209,18 @@ fun LoginScreen(
                             } else {
                                 GoogleAuthManager.signIn(context)
                             }
-                            isGoogleSigningIn = false
                             when (outcome) {
                                 is GoogleSignInOutcome.Success -> {
-                                    onGoogleSignInSuccess(
-                                        outcome.displayName,
-                                        outcome.email,
-                                        outcome.avatarUrl,
-                                    )
+                                    val cloudErr = onGoogleSignInSuccess(outcome)
+                                    if (cloudErr != null) {
+                                        errorMessage = cloudErr
+                                    }
                                 }
                                 GoogleSignInOutcome.Cancelled -> Unit
                                 is GoogleSignInOutcome.NotConfigured -> errorMessage = outcome.message
                                 is GoogleSignInOutcome.Error -> errorMessage = outcome.message
                             }
+                            isGoogleSigningIn = false
                         }
                     },
                     enabled = !isGoogleSigningIn && !isEmailSubmitting,

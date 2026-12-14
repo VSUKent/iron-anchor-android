@@ -11,12 +11,18 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.time.Instant
 
 sealed class EmailAuthOutcome {
     data class Success(
         val userUuid: String,
         val displayName: String,
         val email: String,
+        val accessToken: String? = null,
+        val refreshToken: String? = null,
+        val expiresAtEpochSec: Long? = null,
+        val avatarUrl: String? = null,
     ) : EmailAuthOutcome()
 
     data class ConfirmationRequired(val message: String) : EmailAuthOutcome()
@@ -32,6 +38,16 @@ interface EmailAuthService {
     suspend fun signIn(email: String, password: String): EmailAuthOutcome
     suspend fun signUp(email: String, password: String, displayName: String): EmailAuthOutcome
     suspend fun sendPasswordReset(email: String): PasswordResetOutcome
+    suspend fun signInWithGoogleIdToken(
+        idToken: String,
+        rawNonce: String,
+        fallbackDisplayName: String,
+        fallbackEmail: String,
+        fallbackAvatarUrl: String?,
+    ): EmailAuthOutcome = EmailAuthOutcome.Error("Google cloud authentication is unavailable.")
+
+    suspend fun refreshSession(refreshToken: String): EmailAuthOutcome =
+        EmailAuthOutcome.Error("Session refresh is unavailable.")
 }
 
 internal object EmailAuthServiceProvider {
@@ -43,6 +59,7 @@ internal object EmailAuthServiceProvider {
             supabaseUrl = BuildConfig.SUPABASE_URL,
             publishableKey = BuildConfig.SUPABASE_PUBLISHABLE_KEY,
             resetRedirectUrl = BuildConfig.PASSWORD_RESET_REDIRECT_URL,
+            confirmRedirectUrl = BuildConfig.EMAIL_CONFIRM_REDIRECT_URL,
         )
 }
 
@@ -50,6 +67,7 @@ class SupabaseEmailAuthService internal constructor(
     private val supabaseUrl: String,
     private val publishableKey: String,
     private val resetRedirectUrl: String,
+    private val confirmRedirectUrl: String = "https://iron-anchor-web.vercel.app/confirm-email",
     private val connectionFactory: (URL) -> HttpURLConnection = { url ->
         url.openConnection() as HttpURLConnection
     },
@@ -65,7 +83,7 @@ class SupabaseEmailAuthService internal constructor(
                 return@withContext EmailAuthOutcome.Error("Password must be at least 6 characters.")
             }
             if (!isConfigured()) {
-                return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured in local.properties.")
+                return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
             }
             val body = JSONObject()
                 .put("email", cleanEmail)
@@ -73,20 +91,7 @@ class SupabaseEmailAuthService internal constructor(
                 .toString()
 
             postJson("auth/v1/token?grant_type=password", body).fold(
-                onSuccess = { json ->
-                    val userObj = json.optJSONObject("user")
-                    val uid = userObj?.optString("id").orEmpty()
-                    val userEmail = userObj?.optString("email").orEmpty().ifBlank { cleanEmail }
-                    val meta = userObj?.optJSONObject("user_metadata")
-                    val name = meta?.optString("full_name")?.takeIf(String::isNotBlank)
-                        ?: meta?.optString("name")?.takeIf(String::isNotBlank)
-                        ?: defaultDisplayNameFromEmail(userEmail)
-                    if (uid.isBlank()) {
-                        EmailAuthOutcome.Error("Sign-in succeeded but account details were incomplete.")
-                    } else {
-                        EmailAuthOutcome.Success(userUuid = uid, displayName = name, email = userEmail)
-                    }
-                },
+                onSuccess = { json -> parseSessionResponse(json, fallbackEmail = cleanEmail) },
                 onFailure = { msg -> EmailAuthOutcome.Error(msg) },
             )
         }
@@ -105,29 +110,39 @@ class SupabaseEmailAuthService internal constructor(
             return@withContext EmailAuthOutcome.Error("Password must be at least 6 characters.")
         }
         if (!isConfigured()) {
-            return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured in local.properties.")
+            return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
         }
         val body = JSONObject()
             .put("email", cleanEmail)
             .put("password", password)
             .put("data", JSONObject().put("full_name", cleanName))
             .toString()
+        val querySuffix = if (confirmRedirectUrl.isNotBlank()) {
+            "?redirect_to=${URLEncoder.encode(confirmRedirectUrl.trim(), Charsets.UTF_8.name())}"
+        } else {
+            ""
+        }
 
-        postJson("auth/v1/signup", body).fold(
+        postJson("auth/v1/signup$querySuffix", body).fold(
             onSuccess = { json ->
                 val accessToken = json.optString("access_token")
                 val userObj = json.optJSONObject("user") ?: json
                 val uid = userObj.optString("id")
                 val userEmail = userObj.optString("email").ifBlank { cleanEmail }
+                val identities = userObj.optJSONArray("identities")
                 if (accessToken.isNotBlank() && uid.isNotBlank()) {
-                    EmailAuthOutcome.Success(
-                        userUuid = uid,
-                        displayName = cleanName,
-                        email = userEmail,
+                    parseSessionResponse(
+                        json = json,
+                        fallbackDisplayName = cleanName,
+                        fallbackEmail = userEmail,
+                    )
+                } else if (identities != null && identities.length() == 0) {
+                    EmailAuthOutcome.Error(
+                        "An account with $userEmail already exists. Switch to Log in or tap Forgot password.",
                     )
                 } else {
                     EmailAuthOutcome.ConfirmationRequired(
-                        "Account created! Check $userEmail to verify your email address, then log in.",
+                        "Account created! Check $userEmail and tap Confirm email address, then log in.",
                     )
                 }
             },
@@ -142,11 +157,11 @@ class SupabaseEmailAuthService internal constructor(
                 return@withContext PasswordResetOutcome.Error("Enter the email address for your account.")
             }
             if (!isConfigured()) {
-                return@withContext PasswordResetOutcome.Error("Supabase Auth is not configured in local.properties.")
+                return@withContext PasswordResetOutcome.Error("Supabase Auth is not configured.")
             }
             val payload = JSONObject().put("email", cleanEmail)
             val querySuffix = if (resetRedirectUrl.isNotBlank()) {
-                "?redirect_to=${java.net.URLEncoder.encode(resetRedirectUrl.trim(), Charsets.UTF_8.name())}"
+                "?redirect_to=${URLEncoder.encode(resetRedirectUrl.trim(), Charsets.UTF_8.name())}"
             } else {
                 ""
             }
@@ -159,6 +174,95 @@ class SupabaseEmailAuthService internal constructor(
                 onFailure = { msg -> PasswordResetOutcome.Error(msg) },
             )
         }
+
+    override suspend fun signInWithGoogleIdToken(
+        idToken: String,
+        rawNonce: String,
+        fallbackDisplayName: String,
+        fallbackEmail: String,
+        fallbackAvatarUrl: String?,
+    ): EmailAuthOutcome = withContext(Dispatchers.IO) {
+        if (!isConfigured()) {
+            return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
+        }
+        val body = JSONObject()
+            .put("provider", "google")
+            .put("id_token", idToken)
+            .apply {
+                if (rawNonce.isNotBlank()) put("nonce", rawNonce)
+            }
+            .toString()
+
+        postJson("auth/v1/token?grant_type=id_token", body).fold(
+            onSuccess = { json ->
+                parseSessionResponse(
+                    json = json,
+                    fallbackDisplayName = fallbackDisplayName,
+                    fallbackEmail = fallbackEmail,
+                    fallbackAvatarUrl = fallbackAvatarUrl,
+                )
+            },
+            onFailure = { msg -> EmailAuthOutcome.Error(msg) },
+        )
+    }
+
+    override suspend fun refreshSession(refreshToken: String): EmailAuthOutcome =
+        withContext(Dispatchers.IO) {
+            val cleanRefresh = refreshToken.trim()
+            if (cleanRefresh.isEmpty()) {
+                return@withContext EmailAuthOutcome.Error("Missing refresh token. Please sign in again.")
+            }
+            if (!isConfigured()) {
+                return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
+            }
+            val body = JSONObject().put("refresh_token", cleanRefresh).toString()
+            postJson("auth/v1/token?grant_type=refresh_token", body).fold(
+                onSuccess = { json -> parseSessionResponse(json) },
+                onFailure = { msg -> EmailAuthOutcome.Error(msg) },
+            )
+        }
+
+    private fun parseSessionResponse(
+        json: JSONObject,
+        fallbackDisplayName: String? = null,
+        fallbackEmail: String? = null,
+        fallbackAvatarUrl: String? = null,
+    ): EmailAuthOutcome {
+        val userObj = json.optJSONObject("user")
+        val uid = userObj?.optString("id").orEmpty()
+        val userEmail = userObj?.optString("email").orEmpty().ifBlank { fallbackEmail.orEmpty() }
+        val meta = userObj?.optJSONObject("user_metadata")
+        val name = meta?.optString("full_name")?.takeIf(String::isNotBlank)
+            ?: meta?.optString("name")?.takeIf(String::isNotBlank)
+            ?: fallbackDisplayName?.takeIf(String::isNotBlank)
+            ?: defaultDisplayNameFromEmail(userEmail)
+        val avatar = meta?.optString("avatar_url")?.takeIf(String::isNotBlank)
+            ?: meta?.optString("picture")?.takeIf(String::isNotBlank)
+            ?: fallbackAvatarUrl
+        val accessToken = json.optString("access_token").takeIf(String::isNotBlank)
+        val refreshToken = json.optString("refresh_token").takeIf(String::isNotBlank)
+        val expiresAt = when {
+            json.has("expires_at") && !json.isNull("expires_at") -> json.optLong("expires_at", 0L).takeIf { it > 0L }
+            json.has("expires_in") && !json.isNull("expires_in") -> {
+                val ttl = json.optLong("expires_in", 0L)
+                if (ttl > 0L) Instant.now().epochSecond + ttl else null
+            }
+            else -> null
+        }
+        return if (uid.isBlank()) {
+            EmailAuthOutcome.Error("Sign-in succeeded but account details were incomplete.")
+        } else {
+            EmailAuthOutcome.Success(
+                userUuid = uid,
+                displayName = name,
+                email = userEmail,
+                accessToken = accessToken,
+                refreshToken = refreshToken,
+                expiresAtEpochSec = expiresAt,
+                avatarUrl = avatar,
+            )
+        }
+    }
 
     private fun isConfigured(): Boolean =
         supabaseUrl.trim().startsWith("https://") && publishableKey.trim().isNotEmpty()

@@ -11,6 +11,8 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.ironanchor.landsome.BuildConfig
+import java.security.MessageDigest
+import java.util.UUID
 
 sealed class GoogleSignInOutcome {
     data class Success(
@@ -18,6 +20,7 @@ sealed class GoogleSignInOutcome {
         val email: String,
         val avatarUrl: String?,
         val idToken: String,
+        val rawNonce: String,
     ) : GoogleSignInOutcome()
 
     data object Cancelled : GoogleSignInOutcome()
@@ -34,11 +37,15 @@ object GoogleAuthManager {
             )
         }
 
+        val rawNonce = UUID.randomUUID().toString()
+        val hashedNonce = sha256Hex(rawNonce)
+
         val credentialManager = CredentialManager.create(activityContext)
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(false)
             .setServerClientId(webClientId)
             .setAutoSelectEnabled(false)
+            .setNonce(hashedNonce)
             .build()
 
         val request = GetCredentialRequest.Builder()
@@ -63,6 +70,7 @@ object GoogleAuthManager {
                     email = email,
                     avatarUrl = googleCred.profilePictureUri?.toString(),
                     idToken = googleCred.idToken,
+                    rawNonce = rawNonce,
                 )
             } else {
                 GoogleSignInOutcome.Error("Unexpected Google credential response. Please try again.")
@@ -83,5 +91,10 @@ object GoogleAuthManager {
         } catch (_: Exception) {
             GoogleSignInOutcome.Error("Could not start Google Sign-In. Please try again.")
         }
+    }
+
+    internal fun sha256Hex(value: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        return digest.joinToString(separator = "") { "%02x".format(it) }
     }
 }
