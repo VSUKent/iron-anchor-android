@@ -51,6 +51,16 @@ data class SellerContactInfo(
 
 fun coarsenCoordinate(value: Double): Double = (value * 1000.0).roundToInt() / 1000.0
 
+data class VerificationDocumentAttachment(
+    val id: String = UUID.randomUUID().toString(),
+    val documentType: String = "Supporting Document",
+    val fileName: String,
+    val localPath: String? = null,
+    val cloudStoragePath: String? = null,
+) {
+    val isUploaded: Boolean get() = !cloudStoragePath.isNullOrBlank()
+}
+
 data class SellerListingDraft(
     val id: String = UUID.randomUUID().toString(),
     val ownerUuid: String,
@@ -64,14 +74,16 @@ data class SellerListingDraft(
     val barangayId: String? = null,
     val landTypeId: String? = null,
     val status: String = "draft", // "draft" or "active"
-    val verificationStatus: String = "unverified", // "unverified", "pending", "verified"
+    val verificationStatus: String = "unverified", // "unverified", "pending", "verified", "rejected"
     val description: String = "",
     val roadAccess: String = "",
     val waterSource: String = "",
     val hasElectricity: Boolean = false,
     val terrain: String = "",
     val cropsOrTrees: String = "",
+    val mapLink: String = "",
     val documentStatus: String = "Not submitted",
+    val documents: List<VerificationDocumentAttachment> = emptyList(),
     val localDocumentPath: String? = null,
     val documentFileName: String? = null,
     val cloudDocumentPath: String? = null,
@@ -85,6 +97,29 @@ data class SellerListingDraft(
 ) {
     val publicLatitude: Double? get() = exactLatitude?.let(::coarsenCoordinate)
     val publicLongitude: Double? get() = exactLongitude?.let(::coarsenCoordinate)
+
+    fun effectiveDocuments(): List<VerificationDocumentAttachment> {
+        if (documents.isNotEmpty()) return documents
+        val legacyLocal = localDocumentPath?.takeIf(String::isNotBlank)
+        val legacyCloud = cloudDocumentPath?.takeIf(String::isNotBlank)
+        if (legacyLocal == null && legacyCloud == null) return emptyList()
+        val label = documentStatus
+            .takeIf { it.isNotBlank() && !it.equals("Not submitted", ignoreCase = true) }
+            ?: "Supporting Document"
+        val fileName = documentFileName?.takeIf(String::isNotBlank)
+            ?: legacyCloud?.substringAfterLast('/')
+            ?: legacyLocal?.substringAfterLast('/')
+            ?: "document"
+        return listOf(
+            VerificationDocumentAttachment(
+                id = legacyCloud ?: legacyLocal ?: UUID.randomUUID().toString(),
+                documentType = label,
+                fileName = fileName,
+                localPath = legacyLocal,
+                cloudStoragePath = legacyCloud,
+            ),
+        )
+    }
 
     fun hasLocationPin(): Boolean = exactLatitude != null && exactLongitude != null
 
@@ -137,6 +172,7 @@ data class SellerListingDraft(
         hasElectricity = hasElectricity,
         terrain = terrain.takeIf(String::isNotBlank),
         cropsOrTrees = cropsOrTrees.takeIf(String::isNotBlank),
+        mapLink = mapLink.trim().takeIf(String::isNotBlank),
     )
 }
 
@@ -174,6 +210,7 @@ data class AccountWorkspaceData(
     val sellerListings: List<SellerListingDraft> = emptyList(),
     val reports: List<ListingReportRecord> = emptyList(),
     val notifications: List<WorkspaceNotification> = emptyList(),
+    val seenVerificationFingerprints: Set<String> = emptySet(),
 )
 
 data class WorkspaceSnapshot(
@@ -363,6 +400,7 @@ internal object WorkspaceJsonCodec {
             "notifications",
             JSONArray().apply { data.notifications.forEach { put(encodeNotification(it)) } },
         )
+        obj.put("seenVerificationFingerprints", JSONArray(data.seenVerificationFingerprints.toList()))
         return obj
     }
 
@@ -378,6 +416,7 @@ internal object WorkspaceJsonCodec {
             sellerListings = obj.optJSONArray("sellerListings").mapObjects(::decodeListing),
             reports = obj.optJSONArray("reports").mapObjects(::decodeReport),
             notifications = obj.optJSONArray("notifications").mapObjects(::decodeNotification),
+            seenVerificationFingerprints = obj.optJSONArray("seenVerificationFingerprints").toStringSet(),
         )
     }
 
@@ -462,7 +501,14 @@ internal object WorkspaceJsonCodec {
         .put("hasElectricity", item.hasElectricity)
         .put("terrain", item.terrain)
         .put("cropsOrTrees", item.cropsOrTrees)
+        .put("mapLink", item.mapLink)
         .put("documentStatus", item.documentStatus)
+        .put(
+            "documents",
+            JSONArray().apply {
+                item.effectiveDocuments().forEach { put(encodeDocument(it)) }
+            },
+        )
         .put("localDocumentPath", item.localDocumentPath ?: JSONObject.NULL)
         .put("documentFileName", item.documentFileName ?: JSONObject.NULL)
         .put("cloudDocumentPath", item.cloudDocumentPath ?: JSONObject.NULL)
@@ -474,38 +520,81 @@ internal object WorkspaceJsonCodec {
         .put("anonymousInterestCount", item.anonymousInterestCount)
         .put("updatedAt", item.updatedAt)
 
-    private fun decodeListing(obj: JSONObject): SellerListingDraft = SellerListingDraft(
+    private fun encodeDocument(doc: VerificationDocumentAttachment): JSONObject = JSONObject()
+        .put("id", doc.id)
+        .put("documentType", doc.documentType)
+        .put("fileName", doc.fileName)
+        .put("localPath", doc.localPath ?: JSONObject.NULL)
+        .put("cloudStoragePath", doc.cloudStoragePath ?: JSONObject.NULL)
+
+    private fun decodeDocument(obj: JSONObject): VerificationDocumentAttachment = VerificationDocumentAttachment(
         id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
-        ownerUuid = obj.optString("ownerUuid"),
-        ownerDisplayName = obj.optString("ownerDisplayName").ifBlank { "Baybay Landowner" },
-        title = obj.optString("title"),
-        transactionType = obj.optString("transactionType").ifBlank { "sale" },
-        price = obj.optString("price"),
-        pricePeriod = obj.optString("pricePeriod").ifBlank { "once" },
-        areaValue = obj.optString("areaValue"),
-        areaUnit = obj.optString("areaUnit").ifBlank { "hectare" },
-        barangayId = obj.optNullableString("barangayId"),
-        landTypeId = obj.optNullableString("landTypeId"),
-        status = obj.optString("status").ifBlank { "draft" },
-        verificationStatus = obj.optString("verificationStatus").ifBlank { "unverified" },
-        description = obj.optString("description"),
-        roadAccess = obj.optString("roadAccess"),
-        waterSource = obj.optString("waterSource"),
-        hasElectricity = obj.optBoolean("hasElectricity", false),
-        terrain = obj.optString("terrain"),
-        cropsOrTrees = obj.optString("cropsOrTrees"),
-        documentStatus = obj.optString("documentStatus").ifBlank { "Not submitted" },
-        localDocumentPath = obj.optNullableString("localDocumentPath"),
-        documentFileName = obj.optNullableString("documentFileName"),
-        cloudDocumentPath = obj.optNullableString("cloudDocumentPath"),
-        moderatorNote = obj.optNullableString("moderatorNote"),
-        localPhotoPaths = obj.optJSONArray("localPhotoPaths").toStringList(),
-        contact = decodeContact(obj.optJSONObject("contact")),
-        exactLatitude = obj.optNullableDouble("exactLatitude"),
-        exactLongitude = obj.optNullableDouble("exactLongitude"),
-        anonymousInterestCount = obj.optInt("anonymousInterestCount", 0),
-        updatedAt = obj.optString("updatedAt").ifBlank { Instant.now().toString() },
+        documentType = obj.optString("documentType").ifBlank { "Supporting Document" },
+        fileName = obj.optString("fileName").ifBlank { "document" },
+        localPath = obj.optNullableString("localPath"),
+        cloudStoragePath = obj.optNullableString("cloudStoragePath"),
     )
+
+    private fun decodeListing(obj: JSONObject): SellerListingDraft {
+        val legacyLocalDoc = obj.optNullableString("localDocumentPath")
+        val legacyFileName = obj.optNullableString("documentFileName")
+        val legacyCloudDoc = obj.optNullableString("cloudDocumentPath")
+        val docStatus = obj.optString("documentStatus").ifBlank { "Not submitted" }
+        val parsedDocs = obj.optJSONArray("documents").mapObjects(::decodeDocument)
+        val documents = if (parsedDocs.isNotEmpty() || obj.has("documents")) {
+            parsedDocs
+        } else if (legacyLocalDoc != null || legacyCloudDoc != null) {
+            listOf(
+                VerificationDocumentAttachment(
+                    id = legacyCloudDoc ?: legacyLocalDoc ?: UUID.randomUUID().toString(),
+                    documentType = docStatus.takeIf { !it.equals("Not submitted", ignoreCase = true) }
+                        ?: "Supporting Document",
+                    fileName = legacyFileName
+                        ?: legacyCloudDoc?.substringAfterLast('/')
+                        ?: legacyLocalDoc?.substringAfterLast('/')
+                        ?: "document",
+                    localPath = legacyLocalDoc,
+                    cloudStoragePath = legacyCloudDoc,
+                ),
+            )
+        } else {
+            emptyList()
+        }
+        return SellerListingDraft(
+            id = obj.optString("id").ifBlank { UUID.randomUUID().toString() },
+            ownerUuid = obj.optString("ownerUuid"),
+            ownerDisplayName = obj.optString("ownerDisplayName").ifBlank { "Baybay Landowner" },
+            title = obj.optString("title"),
+            transactionType = obj.optString("transactionType").ifBlank { "sale" },
+            price = obj.optString("price"),
+            pricePeriod = obj.optString("pricePeriod").ifBlank { "once" },
+            areaValue = obj.optString("areaValue"),
+            areaUnit = obj.optString("areaUnit").ifBlank { "hectare" },
+            barangayId = obj.optNullableString("barangayId"),
+            landTypeId = obj.optNullableString("landTypeId"),
+            status = obj.optString("status").ifBlank { "draft" },
+            verificationStatus = obj.optString("verificationStatus").ifBlank { "unverified" },
+            description = obj.optString("description"),
+            roadAccess = obj.optString("roadAccess"),
+            waterSource = obj.optString("waterSource"),
+            hasElectricity = obj.optBoolean("hasElectricity", false),
+            terrain = obj.optString("terrain"),
+            cropsOrTrees = obj.optString("cropsOrTrees"),
+            mapLink = obj.optString("mapLink"),
+            documentStatus = docStatus,
+            documents = documents,
+            localDocumentPath = legacyLocalDoc,
+            documentFileName = legacyFileName,
+            cloudDocumentPath = legacyCloudDoc,
+            moderatorNote = obj.optNullableString("moderatorNote"),
+            localPhotoPaths = obj.optJSONArray("localPhotoPaths").toStringList(),
+            contact = decodeContact(obj.optJSONObject("contact")),
+            exactLatitude = obj.optNullableDouble("exactLatitude"),
+            exactLongitude = obj.optNullableDouble("exactLongitude"),
+            anonymousInterestCount = obj.optInt("anonymousInterestCount", 0),
+            updatedAt = obj.optString("updatedAt").ifBlank { Instant.now().toString() },
+        )
+    }
 
     private fun encodeReport(item: ListingReportRecord): JSONObject = JSONObject()
         .put("id", item.id)

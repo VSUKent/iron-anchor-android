@@ -45,6 +45,7 @@ data class ListingDetails(
     val hasElectricity: Boolean?,
     val terrain: String?,
     val cropsOrTrees: String?,
+    val mapLink: String? = null,
 )
 
 data class ListingPhoto(val id: String, val storagePath: String, val displayOrder: Int)

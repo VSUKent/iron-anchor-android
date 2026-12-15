@@ -4,6 +4,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
@@ -31,11 +37,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -46,6 +61,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.ironanchor.landsome.R
 import com.ironanchor.landsome.data.Listing
@@ -88,20 +105,31 @@ fun VerificationBadge(
     val normalized = status?.lowercase() ?: "unverified"
     val isVerified = normalized == "verified"
     val isPending = normalized == "pending"
+    val isRejected = normalized == "rejected"
     val fg = when {
         isVerified -> MaterialTheme.colorScheme.primary
         isPending -> MaterialTheme.colorScheme.secondary
+        isRejected -> MaterialTheme.colorScheme.error
         else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val containerBg = when {
+        isRejected -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.primaryContainer
+    }
+    val borderColor = when {
+        isRejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+        else -> MaterialTheme.colorScheme.outline
     }
     val label = when {
         isVerified -> "Verified"
         isPending -> "Pending review"
+        isRejected -> "Rejected"
         else -> "Unverified"
     }
 
     Surface(
-        color = MaterialTheme.colorScheme.primaryContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        color = containerBg,
+        border = BorderStroke(1.dp, borderColor),
         shape = RoundedCornerShape(999.dp),
         modifier = modifier,
     ) {
@@ -133,15 +161,10 @@ fun LandPhotoFrame(
     transactionLabel: String,
     photoCount: Int,
     localPhotoPaths: List<String> = emptyList(),
+    onPhotoClick: ((Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val photoModels: List<Any> = localPhotoPaths.mapNotNull { path ->
-        when {
-            path.startsWith("https://", ignoreCase = true) ||
-                path.startsWith("http://", ignoreCase = true) -> path
-            else -> File(path).takeIf(File::exists)
-        }
-    }
+    val photoModels: List<Any> = resolvePhotoModels(localPhotoPaths)
 
     Box(
         modifier = modifier
@@ -167,7 +190,17 @@ fun LandPhotoFrame(
                     model = photoModels[page],
                     contentDescription = "$title photo ${page + 1}",
                     contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (onPhotoClick != null) {
+                                Modifier
+                                    .clickable { onPhotoClick(page) }
+                                    .testTag("photo-frame-expand-$page")
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
 
@@ -187,6 +220,36 @@ fun LandPhotoFrame(
                                 .background(
                                     if (active) Color.White else Color.White.copy(alpha = 0.55f),
                                 ),
+                        )
+                    }
+                }
+            }
+
+            if (onPhotoClick != null) {
+                Surface(
+                    color = Color.Black.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                        .clickable { onPhotoClick(pagerState.currentPage) }
+                        .testTag("photo-maximize-pill"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_fullscreen),
+                            contentDescription = "Maximize photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Tap to zoom",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
                         )
                     }
                 }
@@ -261,6 +324,199 @@ fun LandPhotoFrame(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
+            }
+        }
+    }
+}
+
+private fun resolvePhotoModels(paths: List<String>): List<Any> = paths.mapNotNull { path ->
+    when {
+        path.startsWith("https://", ignoreCase = true) ||
+            path.startsWith("http://", ignoreCase = true) -> path
+        else -> File(path).takeIf(File::exists)
+    }
+}
+
+@Composable
+fun FullscreenPhotoViewerDialog(
+    title: String,
+    photoPaths: List<String>,
+    initialIndex: Int = 0,
+    onDismiss: () -> Unit,
+) {
+    val photoModels = remember(photoPaths) { resolvePhotoModels(photoPaths) }
+    if (photoModels.isEmpty()) {
+        onDismiss()
+        return
+    }
+    val safeInitial = initialIndex.coerceIn(0, photoModels.lastIndex)
+    val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { photoModels.size })
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(pagerState.currentPage) {
+        scale = 1f
+        offset = Offset.Zero
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .testTag("fullscreen-photo-viewer"),
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = scale <= 1.02f,
+                modifier = Modifier.fillMaxSize(),
+            ) { page ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(page) {
+                            detectTapGestures(
+                                onDoubleTap = {
+                                    if (scale > 1.05f) {
+                                        scale = 1f
+                                        offset = Offset.Zero
+                                    } else {
+                                        scale = 2.5f
+                                        offset = Offset.Zero
+                                    }
+                                },
+                            )
+                        }
+                        .pointerInput(page) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pointerCount = event.changes.count { it.pressed }
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val shouldTransform = pointerCount >= 2 || scale > 1.02f
+                                    if (shouldTransform) {
+                                        val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                                        if (nextScale <= 1.02f) {
+                                            scale = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            scale = nextScale
+                                            val maxPan = (nextScale - 1f) * 600f
+                                            offset = Offset(
+                                                x = (offset.x + panChange.x).coerceIn(-maxPan, maxPan),
+                                                y = (offset.y + panChange.y).coerceIn(-maxPan, maxPan),
+                                            )
+                                        }
+                                        event.changes.forEach { change ->
+                                            if (change.pressed) change.consume()
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AsyncImage(
+                        model = photoModels[page],
+                        contentDescription = "$title full photo ${page + 1}",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y,
+                            ),
+                    )
+                }
+            }
+
+            // Top bar with safe-area padding, title, counter, and Close button
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent),
+                        ),
+                    )
+                    .safeDrawingPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = title.ifBlank { "Land Photo" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${pagerState.currentPage + 1} / ${photoModels.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.testTag("photo-viewer-counter"),
+                    )
+                }
+
+                Surface(
+                    color = Color.White.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .clickable(onClick = onDismiss)
+                        .testTag("photo-viewer-close"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_fullscreen_exit),
+                            contentDescription = "Close fullscreen photo",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Close",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                        )
+                    }
+                }
+            }
+
+            // Subtle bottom hint bar
+            Surface(
+                color = Color.Black.copy(alpha = 0.58f),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .safeDrawingPadding()
+                    .padding(bottom = 16.dp),
+            ) {
+                Text(
+                    text = if (photoModels.size > 1) {
+                        "Pinch or double-tap to zoom · Swipe for more"
+                    } else {
+                        "Pinch or double-tap to zoom"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                )
             }
         }
     }

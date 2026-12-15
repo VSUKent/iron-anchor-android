@@ -68,9 +68,12 @@ import com.ironanchor.landsome.data.DocumentImportOutcome
 import com.ironanchor.landsome.data.GeoPointData
 import com.ironanchor.landsome.data.LocalDocumentManager
 import com.ironanchor.landsome.data.LocalPhotoManager
+import com.ironanchor.landsome.data.MapLinkValidationResult
+import com.ironanchor.landsome.data.MapLinkValidator
 import com.ironanchor.landsome.data.PendingCameraCapture
 import com.ironanchor.landsome.data.SellerContactInfo
 import com.ironanchor.landsome.data.SellerListingDraft
+import com.ironanchor.landsome.data.VerificationDocumentAttachment
 import com.ironanchor.landsome.data.WorkspaceNotification
 import com.ironanchor.landsome.ui.app.LandsomeUiState
 import com.ironanchor.landsome.ui.components.BarangayPickerDialog
@@ -265,20 +268,11 @@ fun SellerMyPostsTab(
                                 color = MaterialTheme.colorScheme.primary,
                             )
 
-                            if (!draft.moderatorNote.isNullOrBlank()) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        text = "Moderator note: ${draft.moderatorNote}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    )
-                                }
-                            }
+                            ModeratorNoteBanner(
+                                verificationStatus = draft.verificationStatus,
+                                moderatorNote = draft.moderatorNote,
+                                onEditToResubmit = { onEditListing(draft.id) },
+                            )
 
                             LandPhotoFrame(
                                 title = asListing.title,
@@ -675,10 +669,11 @@ fun ListingEditorScreen(
     var hasElectricity by remember(initialDraft) { mutableStateOf(initialDraft?.hasElectricity ?: false) }
     var terrain by remember(initialDraft) { mutableStateOf(initialDraft?.terrain.orEmpty()) }
     var cropsOrTrees by remember(initialDraft) { mutableStateOf(initialDraft?.cropsOrTrees.orEmpty()) }
-    var documentStatus by remember(initialDraft) { mutableStateOf(initialDraft?.documentStatus ?: "Not submitted") }
-    var localDocumentPath by remember(initialDraft) { mutableStateOf(initialDraft?.localDocumentPath) }
-    var documentFileName by remember(initialDraft) { mutableStateOf(initialDraft?.documentFileName) }
-    val cloudDocumentPath = initialDraft?.cloudDocumentPath
+    var mapLink by remember(initialDraft) { mutableStateOf(initialDraft?.mapLink.orEmpty()) }
+    var mapLinkError by remember(initialDraft) { mutableStateOf<String?>(null) }
+    val initialDocuments = remember(initialDraft) { initialDraft?.effectiveDocuments().orEmpty() }
+    var attachedDocuments by remember(initialDraft) { mutableStateOf(initialDocuments) }
+    var selectedDocType by remember(initialDraft) { mutableStateOf("TCT / OCT Title") }
     var isImportingDocument by remember { mutableStateOf(false) }
     var localPhotoPaths by remember(initialDraft) { mutableStateOf(initialDraft?.localPhotoPaths ?: emptyList()) }
     var contactPhone by remember(initialDraft, ownerUuid, defaultContact) {
@@ -753,12 +748,14 @@ fun ListingEditorScreen(
             isImportingDocument = true
             when (val outcome = LocalDocumentManager.importDocumentUri(context, uri)) {
                 is DocumentImportOutcome.Success -> {
-                    LocalDocumentManager.deleteDocumentFile(localDocumentPath)
-                    localDocumentPath = outcome.document.localPath
-                    documentFileName = outcome.document.displayName
-                    if (documentStatus == "Not submitted") {
-                        documentStatus = "TCT / Title attached"
-                    }
+                    val added = VerificationDocumentAttachment(
+                        id = java.util.UUID.randomUUID().toString(),
+                        documentType = selectedDocType,
+                        fileName = outcome.document.displayName,
+                        localPath = outcome.document.localPath,
+                        cloudStoragePath = null,
+                    )
+                    attachedDocuments = attachedDocuments + added
                     errorMessage = null
                 }
                 is DocumentImportOutcome.Error -> {
@@ -771,42 +768,53 @@ fun ListingEditorScreen(
 
     val selectedBarangayName = barangays.firstOrNull { it.id == barangayId }?.name
     val cameraFocusHint = BaybayBarangays.approxCenterFor(selectedBarangayName)
-    val docOptions = listOf("Not submitted", "Tax Declaration attached", "TCT / Title attached")
-
-    fun buildDraft(): SellerListingDraft = SellerListingDraft(
-        id = initialDraft?.id ?: java.util.UUID.randomUUID().toString(),
-        ownerUuid = ownerUuid,
-        ownerDisplayName = ownerDisplayName,
-        title = title.trim(),
-        transactionType = transactionType,
-        price = price.trim(),
-        pricePeriod = if (transactionType == "sale") "once" else pricePeriod,
-        areaValue = areaValue.trim(),
-        areaUnit = areaUnit,
-        barangayId = barangayId,
-        landTypeId = landTypeId,
-        status = initialDraft?.status ?: "draft",
-        verificationStatus = initialDraft?.verificationStatus ?: "unverified",
-        description = description.trim(),
-        roadAccess = roadAccess.trim(),
-        waterSource = waterSource.trim(),
-        hasElectricity = hasElectricity,
-        terrain = terrain.trim(),
-        cropsOrTrees = cropsOrTrees.trim(),
-        documentStatus = documentStatus,
-        localDocumentPath = localDocumentPath,
-        documentFileName = documentFileName,
-        cloudDocumentPath = cloudDocumentPath,
-        moderatorNote = initialDraft?.moderatorNote,
-        localPhotoPaths = localPhotoPaths,
-        contact = SellerContactInfo(
-            phoneNumber = contactPhone.trim(),
-            facebookOrMessenger = contactMessenger.trim(),
-        ),
-        exactLatitude = pinnedPoint?.latitude,
-        exactLongitude = pinnedPoint?.longitude,
-        anonymousInterestCount = initialDraft?.anonymousInterestCount ?: 0,
+    val docTypeOptions = listOf(
+        "TCT / OCT Title",
+        "Tax Declaration",
+        "Deed of Sale",
+        "Rental Authorization / Gov ID",
+        "Other Proof",
     )
+
+    fun buildDraft(): SellerListingDraft {
+        val latestDoc = attachedDocuments.lastOrNull()
+        return SellerListingDraft(
+            id = initialDraft?.id ?: java.util.UUID.randomUUID().toString(),
+            ownerUuid = ownerUuid,
+            ownerDisplayName = ownerDisplayName,
+            title = title.trim(),
+            transactionType = transactionType,
+            price = price.trim(),
+            pricePeriod = if (transactionType == "sale") "once" else pricePeriod,
+            areaValue = areaValue.trim(),
+            areaUnit = areaUnit,
+            barangayId = barangayId,
+            landTypeId = landTypeId,
+            status = initialDraft?.status ?: "draft",
+            verificationStatus = initialDraft?.verificationStatus ?: "unverified",
+            description = description.trim(),
+            roadAccess = roadAccess.trim(),
+            waterSource = waterSource.trim(),
+            hasElectricity = hasElectricity,
+            terrain = terrain.trim(),
+            cropsOrTrees = cropsOrTrees.trim(),
+            mapLink = mapLink.trim(),
+            documentStatus = latestDoc?.documentType ?: "Not submitted",
+            documents = attachedDocuments,
+            localDocumentPath = attachedDocuments.lastOrNull { !it.localPath.isNullOrBlank() }?.localPath,
+            documentFileName = latestDoc?.fileName,
+            cloudDocumentPath = attachedDocuments.lastOrNull { !it.cloudStoragePath.isNullOrBlank() }?.cloudStoragePath,
+            moderatorNote = initialDraft?.moderatorNote,
+            localPhotoPaths = localPhotoPaths,
+            contact = SellerContactInfo(
+                phoneNumber = contactPhone.trim(),
+                facebookOrMessenger = contactMessenger.trim(),
+            ),
+            exactLatitude = pinnedPoint?.latitude,
+            exactLongitude = pinnedPoint?.longitude,
+            anonymousInterestCount = initialDraft?.anonymousInterestCount ?: 0,
+        )
+    }
 
     Column(
         modifier = modifier
@@ -1060,6 +1068,45 @@ fun ListingEditorScreen(
             },
         )
 
+        OutlinedTextField(
+            value = mapLink,
+            onValueChange = { next ->
+                mapLink = next
+                mapLinkError = when (val check = MapLinkValidator.validate(next)) {
+                    is MapLinkValidationResult.Valid -> null
+                    is MapLinkValidationResult.Invalid -> check.message
+                }
+                errorMessage = null
+            },
+            label = { Text("Detailed Map Link (Optional)") },
+            placeholder = { Text("https://maps.app.goo.gl/... or Google Maps link") },
+            supportingText = {
+                Text(
+                    text = mapLinkError
+                        ?: "Optional https:// Google Maps, OpenStreetMap, Apple Maps, or Waze link shown to signed-in buyers.",
+                )
+            },
+            isError = mapLinkError != null,
+            singleLine = true,
+            trailingIcon = if (mapLink.isNotBlank()) {
+                {
+                    TextButton(
+                        onClick = {
+                            mapLink = ""
+                            mapLinkError = null
+                        },
+                    ) {
+                        Text("Clear")
+                    }
+                }
+            } else {
+                null
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("editor-map-link"),
+        )
+
         HorizontalDivider()
 
         Text("Direct Seller Contact * (at least one)", style = MaterialTheme.typography.titleSmall)
@@ -1132,8 +1179,22 @@ fun ListingEditorScreen(
 
         Text("Document Verification (Private · Moderator Only)", style = MaterialTheme.typography.titleSmall)
         Text(
-            text = "Attach a PDF or photo of your Land Title (TCT/OCT) or Tax Declaration (max 20 MB). Stored privately for Landsome moderators — never shown to buyers.",
+            text = "Optional for publishing, required for a Verified badge. Attach one or more PDF/JPEG/PNG files (max 20 MB each) such as Land Title (TCT/OCT), Tax Declaration, Deed, or Rental Authorization. Stored privately for Landsome moderators only.",
             style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (initialDraft != null) {
+            ModeratorNoteBanner(
+                verificationStatus = initialDraft.verificationStatus,
+                moderatorNote = initialDraft.moderatorNote,
+                onEditToResubmit = null,
+            )
+        }
+
+        Text(
+            text = "Credential type for next upload:",
+            style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Row(
@@ -1142,80 +1203,110 @@ fun ListingEditorScreen(
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            docOptions.forEach { option ->
+            docTypeOptions.forEach { option ->
                 FilterChip(
-                    selected = documentStatus == option,
-                    onClick = { documentStatus = option },
-                    label = { Text(option.substringBefore(" attached")) },
+                    selected = selectedDocType == option,
+                    onClick = { selectedDocType = option },
+                    label = { Text(option) },
                 )
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        OutlinedButton(
+            enabled = !isImportingDocument && !isSaving,
+            onClick = {
+                documentLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png"))
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("attach-verification-document"),
         ) {
-            OutlinedButton(
-                enabled = !isImportingDocument && !isSaving,
-                onClick = {
-                    documentLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png"))
+            Text(
+                text = when {
+                    isImportingDocument -> "Importing document..."
+                    attachedDocuments.isEmpty() -> "Add Credential (PDF or Photo)"
+                    else -> "Add Another Credential (PDF or Photo)"
                 },
-                shape = RoundedCornerShape(12.dp),
+            )
+        }
+
+        if (attachedDocuments.isNotEmpty()) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("attach-verification-document"),
+                    .fillMaxWidth()
+                    .testTag("editor-attached-documents-list"),
             ) {
-                Text(
-                    text = when {
-                        isImportingDocument -> "Importing document..."
-                        !localDocumentPath.isNullOrBlank() -> "Replace attached document"
-                        !cloudDocumentPath.isNullOrBlank() -> "Upload updated document"
-                        else -> "Attach Title / Tax Dec (PDF or Photo)"
-                    },
-                )
-            }
-            if (!localDocumentPath.isNullOrBlank()) {
-                TextButton(
-                    onClick = {
-                        LocalDocumentManager.deleteDocumentFile(localDocumentPath)
-                        localDocumentPath = null
-                        documentFileName = cloudDocumentPath?.substringAfterLast('/')
-                    },
-                ) {
-                    Text("Remove")
+                attachedDocuments.forEach { doc ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = doc.documentType,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = doc.fileName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = if (doc.isUploaded) "Uploaded privately" else "Ready to upload on save",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                enabled = !isSaving,
+                                onClick = {
+                                    LocalDocumentManager.deleteDocumentFile(doc.localPath)
+                                    attachedDocuments = attachedDocuments.filterNot { it.id == doc.id }
+                                },
+                                modifier = Modifier.testTag("remove-verification-document-${doc.id}"),
+                            ) {
+                                Text("Remove", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
                 }
             }
         }
-        val activeDocLabel = when {
-            !localDocumentPath.isNullOrBlank() -> "Ready to upload: ${documentFileName ?: "Selected document"}"
-            !cloudDocumentPath.isNullOrBlank() -> "Uploaded privately: ${documentFileName ?: cloudDocumentPath.substringAfterLast('/')}"
-            else -> null
-        }
-        if (activeDocLabel != null) {
+
+        val credentialsEditedOnVerified = initialDraft?.verificationStatus.equals("verified", ignoreCase = true) &&
+            attachedDocuments != initialDocuments
+        if (credentialsEditedOnVerified) {
             Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.errorContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("verified-credential-edit-warning"),
             ) {
                 Text(
-                    text = activeDocLabel,
+                    text = if (attachedDocuments.isEmpty()) {
+                        "Warning: Removing all credentials from a Verified listing will reset its status to Unverified when saved."
+                    } else {
+                        "Warning: Updating credentials on a Verified listing will send it back to Pending review so a moderator can re-verify the new proof."
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                )
-            }
-        }
-        if (!initialDraft?.moderatorNote.isNullOrBlank()) {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "Moderator note: ${initialDraft?.moderatorNote}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
         }
@@ -1293,5 +1384,90 @@ fun ListingEditorScreen(
             initialIndex = startIndex,
             onDismiss = { previewPhotoIndex = null },
         )
+    }
+}
+
+@Composable
+private fun ModeratorNoteBanner(
+    verificationStatus: String,
+    moderatorNote: String?,
+    onEditToResubmit: (() -> Unit)?,
+) {
+    val normalized = verificationStatus.lowercase().trim()
+    val cleanNote = moderatorNote?.trim().orEmpty()
+    val showBanner = normalized == "rejected" || cleanNote.isNotEmpty()
+    if (!showBanner) return
+
+    val isRejected = normalized == "rejected"
+    val isVerified = normalized == "verified"
+
+    val bg = when {
+        isRejected -> MaterialTheme.colorScheme.errorContainer
+        isVerified -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val borderColor = when {
+        isRejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+        isVerified -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+        else -> MaterialTheme.colorScheme.outline
+    }
+    val titleColor = when {
+        isRejected -> MaterialTheme.colorScheme.error
+        isVerified -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val bodyColor = when {
+        isRejected -> MaterialTheme.colorScheme.onErrorContainer
+        isVerified -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val heading = when {
+        isRejected -> "Verification Rejected — Action Needed"
+        isVerified -> "Verified by Moderator"
+        else -> "Moderator Note"
+    }
+    val body = when {
+        cleanNote.isNotEmpty() -> cleanNote
+        isRejected -> "Your supporting credentials were not approved. Update your attached documents and save to resubmit for review."
+        else -> ""
+    }
+
+    Surface(
+        color = bg,
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("moderator-note-banner"),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = heading,
+                style = MaterialTheme.typography.labelLarge,
+                color = titleColor,
+            )
+            if (body.isNotEmpty()) {
+                Text(
+                    text = body,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = bodyColor,
+                )
+            }
+            if (isRejected && onEditToResubmit != null) {
+                TextButton(
+                    onClick = onEditToResubmit,
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "Update Credentials & Resubmit →",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+        }
     }
 }

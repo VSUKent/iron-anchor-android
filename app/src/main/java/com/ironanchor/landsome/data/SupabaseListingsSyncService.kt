@@ -23,6 +23,7 @@ data class CloudPrivateDetails(
     val hasElectricity: Boolean? = null,
     val terrain: String? = null,
     val cropsOrTrees: String? = null,
+    val mapLink: String? = null,
     val sellerDisplayName: String? = null,
     val sellerPhone: String? = null,
     val sellerMessenger: String? = null,
@@ -202,7 +203,7 @@ class SupabaseListingsSyncService internal constructor(
     ): CloudPrivateDetails? = withContext(Dispatchers.IO) {
         if (!isConfigured() || !isUuid(listingId) || accessToken.isBlank()) return@withContext null
         val path = "rest/v1/listing_private_details" +
-            "?select=description,road_access,water_source,has_electricity,terrain,crops_or_trees," +
+            "?select=description,road_access,water_source,has_electricity,terrain,crops_or_trees,map_link," +
             "seller_display_name,seller_phone,seller_messenger" +
             "&listing_uuid=eq.$listingId&archived_at=is.null&limit=1"
         val result = requestJson("GET", path, accessToken = accessToken)
@@ -220,6 +221,7 @@ class SupabaseListingsSyncService internal constructor(
             },
             terrain = obj.optNullableString("terrain"),
             cropsOrTrees = obj.optNullableString("crops_or_trees"),
+            mapLink = obj.optNullableString("map_link"),
             sellerDisplayName = obj.optNullableString("seller_display_name"),
             sellerPhone = obj.optNullableString("seller_phone"),
             sellerMessenger = obj.optNullableString("seller_messenger"),
@@ -252,7 +254,7 @@ class SupabaseListingsSyncService internal constructor(
         )
         val detailsById = fetchKeyedMap(
             path = "rest/v1/listing_private_details?select=listing_uuid,description,road_access,water_source," +
-                "has_electricity,terrain,crops_or_trees,seller_display_name,seller_phone,seller_messenger" +
+                "has_electricity,terrain,crops_or_trees,map_link,seller_display_name,seller_phone,seller_messenger" +
                 "&listing_uuid=in.($idFilter)&archived_at=is.null",
             accessToken = accessToken,
         )
@@ -261,11 +263,35 @@ class SupabaseListingsSyncService internal constructor(
                 "&listing_uuid=in.($idFilter)&archived_at=is.null",
             accessToken = accessToken,
         )
-        val documentsById = fetchKeyedMap(
-            path = "rest/v1/listing_documents?select=listing_uuid,document_type,storage_path" +
-                "&listing_uuid=in.($idFilter)&archived_at=is.null&order=created_at.desc",
+        val documentsById = LinkedHashMap<String, MutableList<VerificationDocumentAttachment>>()
+        val docsRes = requestJson(
+            "GET",
+            "rest/v1/listing_documents?select=listing_document_uuid,listing_uuid,document_type,storage_path,created_at" +
+                "&listing_uuid=in.($idFilter)&archived_at=is.null&order=created_at.asc",
             accessToken = accessToken,
         )
+        if (docsRes is RawResult.Ok) {
+            runCatching { JSONArray(docsRes.body) }.getOrNull()?.let { dArr ->
+                for (i in 0 until dArr.length()) {
+                    val obj = dArr.optJSONObject(i) ?: continue
+                    val lid = obj.optString("listing_uuid")
+                    val docUuid = obj.optString("listing_document_uuid").ifBlank { UUID.randomUUID().toString() }
+                    val sp = obj.optString("storage_path")
+                    val dtype = obj.optNullableString("document_type") ?: "Supporting Document"
+                    if (lid.isNotBlank() && sp.isNotBlank()) {
+                        documentsById.getOrPut(lid) { mutableListOf() }.add(
+                            VerificationDocumentAttachment(
+                                id = docUuid,
+                                documentType = dtype,
+                                fileName = sp.substringAfterLast('/'),
+                                localPath = null,
+                                cloudStoragePath = sp,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
         val photosById = LinkedHashMap<String, MutableList<String>>()
         val photosRes = requestJson(
             "GET",
@@ -294,16 +320,12 @@ class SupabaseListingsSyncService internal constructor(
             val loc = locationsById[lid]
             val det = detailsById[lid]
             val ver = verificationsById[lid]
-            val doc = documentsById[lid]
+            val docs = documentsById[lid].orEmpty()
+            val latestDoc = docs.lastOrNull()
             val exactLat = loc?.optNullableDouble("exact_latitude") ?: row.optNullableDouble("public_latitude")
             val exactLon = loc?.optNullableDouble("exact_longitude") ?: row.optNullableDouble("public_longitude")
-            val cloudDocPath = doc?.optNullableString("storage_path")
-            val docType = doc?.optNullableString("document_type")
-            val docStatus = when {
-                !docType.isNullOrBlank() -> docType
-                !cloudDocPath.isNullOrBlank() -> "Document uploaded"
-                else -> "Not submitted"
-            }
+            val cloudDocPath = latestDoc?.cloudStoragePath
+            val docStatus = latestDoc?.documentType ?: "Not submitted"
             drafts += SellerListingDraft(
                 id = lid,
                 ownerUuid = row.optString("owner_uuid").ifBlank { ownerUuid },
@@ -324,8 +346,10 @@ class SupabaseListingsSyncService internal constructor(
                 hasElectricity = det?.optBoolean("has_electricity", false) ?: false,
                 terrain = det?.optNullableString("terrain").orEmpty(),
                 cropsOrTrees = det?.optNullableString("crops_or_trees").orEmpty(),
+                mapLink = det?.optNullableString("map_link").orEmpty(),
                 documentStatus = docStatus,
-                documentFileName = cloudDocPath?.substringAfterLast('/'),
+                documents = docs,
+                documentFileName = latestDoc?.fileName,
                 cloudDocumentPath = cloudDocPath,
                 moderatorNote = ver?.optNullableString("moderator_note"),
                 localPhotoPaths = photosById[lid].orEmpty(),
@@ -459,6 +483,7 @@ class SupabaseListingsSyncService internal constructor(
             .put("has_electricity", draft.hasElectricity)
             .put("terrain", draft.terrain.trim().ifBlank { null } ?: JSONObject.NULL)
             .put("crops_or_trees", draft.cropsOrTrees.trim().ifBlank { null } ?: JSONObject.NULL)
+            .put("map_link", draft.mapLink.trim().ifBlank { null } ?: JSONObject.NULL)
             .put("seller_display_name", draft.ownerDisplayName.trim().ifBlank { null } ?: JSONObject.NULL)
             .put("seller_phone", draft.contact.phoneNumber.trim().ifBlank { null } ?: JSONObject.NULL)
             .put("seller_messenger", draft.contact.facebookOrMessenger.trim().ifBlank { null } ?: JSONObject.NULL)
@@ -577,22 +602,55 @@ class SupabaseListingsSyncService internal constructor(
             }
         }
 
-        // 6. Upload private supporting verification document (if newly attached) and submit 'pending' verification
-        var syncedCloudDocPath = draft.cloudDocumentPath
-        var syncedVerificationStatus = draft.verificationStatus
-        val localDocPath = draft.localDocumentPath?.takeIf(String::isNotBlank)
-        if (localDocPath != null) {
-            val docBytes = fileBytesReader(localDocPath)
-            if (docBytes == null || docBytes.isEmpty()) {
-                return@withContext CloudListingSyncResult.Failure("Could not read the attached verification document.")
+        // 6. Sync private supporting verification documents (add/remove multiple) and smart verification status
+        val existingDocsRes = requestJson(
+            method = "GET",
+            path = "rest/v1/listing_documents?select=listing_document_uuid,document_type,storage_path" +
+                "&listing_uuid=eq.$listingId&archived_at=is.null",
+            accessToken = accessToken,
+        )
+        val existingDocRows = mutableListOf<Triple<String, String, String>>()
+        if (existingDocsRes is RawResult.Ok) {
+            runCatching { JSONArray(existingDocsRes.body) }.getOrNull()?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val did = obj.optString("listing_document_uuid")
+                    val dtype = obj.optString("document_type").ifBlank { "Supporting Document" }
+                    val sp = obj.optString("storage_path")
+                    if (did.isNotBlank() && sp.isNotBlank()) {
+                        existingDocRows += Triple(did, dtype, sp)
+                    }
+                }
             }
-            val mimeType = LocalDocumentManager.mimeTypeForPath(localDocPath)
+        }
+
+        val desiredDocs = draft.effectiveDocuments()
+        val keptCloudPaths = desiredDocs.mapNotNull { it.cloudStoragePath?.takeIf(String::isNotBlank) }.toSet()
+        val syncedDocs = mutableListOf<VerificationDocumentAttachment>()
+        var uploadedNewCount = 0
+        var archivedRemovedCount = 0
+
+        for (doc in desiredDocs) {
+            val cloudPath = doc.cloudStoragePath?.takeIf(String::isNotBlank)
+            if (cloudPath != null) {
+                syncedDocs += doc.copy(localPath = null)
+                continue
+            }
+            val localPath = doc.localPath?.takeIf(String::isNotBlank) ?: continue
+            val docBytes = fileBytesReader(localPath)
+            if (docBytes == null || docBytes.isEmpty()) {
+                return@withContext CloudListingSyncResult.Failure(
+                    "Could not read the attached verification document (${doc.fileName}).",
+                )
+            }
+            val mimeType = LocalDocumentManager.mimeTypeForPath(localPath)
             val ext = when (mimeType) {
                 "application/pdf" -> "pdf"
                 "image/png" -> "png"
                 else -> "jpg"
             }
-            val docStoragePath = "$listingId/doc_${UUID.randomUUID()}.$ext"
+            val newDocUuid = UUID.randomUUID().toString()
+            val docStoragePath = "$listingId/doc_$newDocUuid.$ext"
             val docUploadRes = uploadBinary(
                 path = "storage/v1/object/$LISTING_DOCUMENTS_BUCKET/$docStoragePath",
                 bytes = docBytes,
@@ -602,7 +660,7 @@ class SupabaseListingsSyncService internal constructor(
             if (docUploadRes is RawResult.Err) {
                 return@withContext CloudListingSyncResult.Failure(docUploadRes.message, docUploadRes.isAuthError)
             }
-            val docTypeLabel = draft.documentStatus
+            val docTypeLabel = doc.documentType
                 .takeIf { it.isNotBlank() && !it.equals("Not submitted", ignoreCase = true) }
                 ?: "Supporting Document"
             val docInsertRes = requestJson(
@@ -610,7 +668,7 @@ class SupabaseListingsSyncService internal constructor(
                 path = "rest/v1/listing_documents",
                 accessToken = accessToken,
                 body = JSONObject()
-                    .put("listing_document_uuid", UUID.randomUUID().toString())
+                    .put("listing_document_uuid", newDocUuid)
                     .put("listing_uuid", listingId)
                     .put("submitted_by_uuid", ownerUuid)
                     .put("document_type", docTypeLabel)
@@ -622,40 +680,101 @@ class SupabaseListingsSyncService internal constructor(
             if (docInsertRes is RawResult.Err) {
                 return@withContext CloudListingSyncResult.Failure(docInsertRes.message, docInsertRes.isAuthError)
             }
-            syncedCloudDocPath = docStoragePath
-
-            // Submit listing_verifications = 'pending' (RLS allows owner pending only when document exists)
-            val pendingPatch = JSONObject()
-                .put("status", "pending")
-                .put("reviewed_by_uuid", JSONObject.NULL)
-                .put("reviewed_at", JSONObject.NULL)
-                .put("updated_at", nowIso)
-            val pendingInsert = JSONObject()
-                .put("listing_verification_uuid", UUID.randomUUID().toString())
-                .put("listing_uuid", listingId)
-                .put("status", "pending")
-                .put("reviewed_by_uuid", JSONObject.NULL)
-                .put("reviewed_at", JSONObject.NULL)
-                .put("updated_at", nowIso)
-            val verErr = patchOrInsertChild(
-                table = "listing_verifications",
-                listingId = listingId,
-                patchPayload = pendingPatch,
-                insertPayload = pendingInsert,
-                accessToken = accessToken,
+            uploadedNewCount++
+            syncedDocs += VerificationDocumentAttachment(
+                id = newDocUuid,
+                documentType = docTypeLabel,
+                fileName = doc.fileName.ifBlank { docStoragePath.substringAfterLast('/') },
+                localPath = null,
+                cloudStoragePath = docStoragePath,
             )
-            if (verErr == null) {
-                syncedVerificationStatus = "pending"
+        }
+
+        // Soft-archive any cloud documents removed by the seller during edit
+        for ((docUuid, _, storagePath) in existingDocRows) {
+            if (storagePath !in keptCloudPaths) {
+                val archiveDocRes = requestJson(
+                    method = "PATCH",
+                    path = "rest/v1/listing_documents?listing_document_uuid=eq.$docUuid",
+                    accessToken = accessToken,
+                    body = JSONObject().put("archived_at", nowIso).put("updated_at", nowIso).toString(),
+                    prefer = "return=minimal",
+                )
+                if (archiveDocRes is RawResult.Err) {
+                    return@withContext CloudListingSyncResult.Failure(archiveDocRes.message, archiveDocRes.isAuthError)
+                }
+                archivedRemovedCount++
             }
         }
 
+        val docsChanged = uploadedNewCount > 0 || archivedRemovedCount > 0
+        var syncedVerificationStatus = draft.verificationStatus.lowercase().ifBlank { "unverified" }
+        var syncedModeratorNote = draft.moderatorNote
+
+        when {
+            syncedDocs.isEmpty() && (docsChanged || syncedVerificationStatus in setOf("pending", "rejected", "verified")) -> {
+                val unverifiedPatch = JSONObject()
+                    .put("status", "unverified")
+                    .put("reviewed_by_uuid", JSONObject.NULL)
+                    .put("reviewed_at", JSONObject.NULL)
+                    .put("moderator_note", JSONObject.NULL)
+                    .put("updated_at", nowIso)
+                val patchVerRes = requestJson(
+                    method = "PATCH",
+                    path = "rest/v1/listing_verifications?listing_uuid=eq.$listingId&archived_at=is.null",
+                    accessToken = accessToken,
+                    body = unverifiedPatch.toString(),
+                    prefer = "return=representation",
+                )
+                if (patchVerRes is RawResult.Err) {
+                    return@withContext CloudListingSyncResult.Failure(patchVerRes.message, patchVerRes.isAuthError)
+                }
+                syncedVerificationStatus = "unverified"
+                syncedModeratorNote = null
+            }
+
+            syncedDocs.isNotEmpty() && (docsChanged || syncedVerificationStatus in setOf("unverified", "rejected")) -> {
+                val pendingPatch = JSONObject()
+                    .put("status", "pending")
+                    .put("reviewed_by_uuid", JSONObject.NULL)
+                    .put("reviewed_at", JSONObject.NULL)
+                    .put("moderator_note", JSONObject.NULL)
+                    .put("updated_at", nowIso)
+                val pendingInsert = JSONObject()
+                    .put("listing_verification_uuid", UUID.randomUUID().toString())
+                    .put("listing_uuid", listingId)
+                    .put("status", "pending")
+                    .put("reviewed_by_uuid", JSONObject.NULL)
+                    .put("reviewed_at", JSONObject.NULL)
+                    .put("moderator_note", JSONObject.NULL)
+                    .put("updated_at", nowIso)
+                val verErr = patchOrInsertChild(
+                    table = "listing_verifications",
+                    listingId = listingId,
+                    patchPayload = pendingPatch,
+                    insertPayload = pendingInsert,
+                    accessToken = accessToken,
+                )
+                if (verErr != null) {
+                    return@withContext CloudListingSyncResult.Failure(verErr.message, verErr.isAuthError)
+                }
+                syncedVerificationStatus = "pending"
+                syncedModeratorNote = null
+            }
+        }
+
+        val latestSyncedDoc = syncedDocs.lastOrNull()
         CloudListingSyncResult.Success(
             syncedDraft = draft.copy(
                 id = listingId,
                 status = if (publish) "active" else "draft",
                 verificationStatus = syncedVerificationStatus,
+                moderatorNote = syncedModeratorNote,
+                documentStatus = latestSyncedDoc?.documentType ?: "Not submitted",
+                documents = syncedDocs,
                 localDocumentPath = null,
-                cloudDocumentPath = syncedCloudDocPath,
+                documentFileName = latestSyncedDoc?.fileName,
+                cloudDocumentPath = latestSyncedDoc?.cloudStoragePath,
                 localPhotoPaths = if (finalPhotoUrls.isNotEmpty()) finalPhotoUrls else draft.localPhotoPaths,
                 updatedAt = nowIso,
             ),
