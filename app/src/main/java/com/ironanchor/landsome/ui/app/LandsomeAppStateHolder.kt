@@ -26,6 +26,8 @@ import com.ironanchor.landsome.data.ListingReportRecord
 import com.ironanchor.landsome.data.ListingsRepository
 import com.ironanchor.landsome.data.LocalDocumentManager
 import com.ironanchor.landsome.data.LocalPhotoManager
+import com.ironanchor.landsome.data.MapLinkValidationResult
+import com.ironanchor.landsome.data.MapLinkValidator
 import com.ironanchor.landsome.data.NoOpCloudListingsGateway
 import com.ironanchor.landsome.data.PasswordResetOutcome
 import com.ironanchor.landsome.data.SellerContactInfo
@@ -118,6 +120,8 @@ data class LandsomeUiState(
     val isEditorOpen: Boolean = false,
     val reports: List<ListingReportRecord> = emptyList(),
     val notifications: List<WorkspaceNotification> = emptyList(),
+    val seenVerificationFingerprints: Set<String> = emptySet(),
+    val pendingSystemNotifications: List<WorkspaceNotification> = emptyList(),
 ) {
     val isSignedIn: Boolean get() = session is UserSession.SignedIn
     val isGuest: Boolean get() = session is UserSession.Guest
@@ -192,6 +196,7 @@ class LandsomeAppStateHolder(
             allLocalActiveListings = collectAllActiveLocalListings(),
             reports = account.reports,
             notifications = account.notifications,
+            seenVerificationFingerprints = account.seenVerificationFingerprints,
         )
     }
 
@@ -218,6 +223,7 @@ class LandsomeAppStateHolder(
             sellerListings = state.sellerListings,
             reports = state.reports,
             notifications = state.notifications,
+            seenVerificationFingerprints = state.seenVerificationFingerprints,
         )
     }
 
@@ -457,10 +463,21 @@ class LandsomeAppStateHolder(
         }
     }
 
-    private suspend fun syncMyListingsFromCloud() {
-        if (cloudListingsGateway is NoOpCloudListingsGateway) return
-        val signedIn = state.session as? UserSession.SignedIn ?: return
-        val token = ensureFreshAccessToken() ?: return
+    fun clearPendingSystemNotifications() {
+        if (state.pendingSystemNotifications.isNotEmpty()) {
+            state = state.copy(pendingSystemNotifications = emptyList())
+        }
+    }
+
+    suspend fun syncVerificationUpdatesOnResume() {
+        if (!state.isSignedIn || cloudListingsGateway is NoOpCloudListingsGateway) return
+        syncMyListingsFromCloud()
+    }
+
+    private suspend fun syncMyListingsFromCloud(): Int {
+        if (cloudListingsGateway is NoOpCloudListingsGateway) return 0
+        val signedIn = state.session as? UserSession.SignedIn ?: return 0
+        val token = ensureFreshAccessToken() ?: return 0
         val cloudListings = runCatching {
             cloudListingsGateway.fetchMyListings(
                 ownerUuid = signedIn.userUuid,
@@ -469,13 +486,75 @@ class LandsomeAppStateHolder(
             )
         }.getOrNull()
 
+        var newVerificationCount = 0
         if (cloudListings != null) {
             val cloudIds = cloudListings.mapTo(mutableSetOf()) { it.id }
             val localOnlyDrafts = state.sellerListings.filter {
                 it.id !in cloudIds && it.status == "draft"
             }
             val merged = (cloudListings + localOnlyDrafts).sortedByDescending { it.updatedAt }
-            state = state.copy(sellerListings = merged)
+
+            val seen = state.seenVerificationFingerprints.toMutableSet()
+            val newVerificationNotifs = mutableListOf<WorkspaceNotification>()
+            for (listing in cloudListings) {
+                val status = listing.verificationStatus.lowercase().trim()
+                if (status != "verified" && status != "rejected") continue
+                val cleanNote = listing.moderatorNote?.trim().orEmpty()
+                val fingerprint = "${listing.id}|$status|$cleanNote"
+                if (fingerprint !in seen) {
+                    seen += fingerprint
+                    val titleLabel = listing.title.ifBlank { "Your listing" }
+                    val notif = if (status == "verified") {
+                        WorkspaceNotification(
+                            title = "Approved & Verified: $titleLabel",
+                            summary = if (cleanNote.isNotEmpty()) {
+                                "Moderator note: $cleanNote · Your listing now displays the Verified badge."
+                            } else {
+                                "Your listing passed moderator review and now displays the Verified badge."
+                            },
+                            category = "verification",
+                            isRead = false,
+                            listingId = listing.id,
+                            openDraftEditor = false,
+                        )
+                    } else {
+                        WorkspaceNotification(
+                            title = "Verification rejected: $titleLabel",
+                            summary = if (cleanNote.isNotEmpty()) {
+                                "Moderator note: $cleanNote · Tap to update credentials and resubmit."
+                            } else {
+                                "Moderator rejected your verification request · Tap to update credentials and resubmit."
+                            },
+                            category = "verification",
+                            isRead = false,
+                            listingId = listing.id,
+                            openDraftEditor = true,
+                        )
+                    }
+                    newVerificationNotifs += notif
+                }
+            }
+            newVerificationCount = newVerificationNotifs.size
+            val nextBanner = when {
+                newVerificationNotifs.size == 1 -> newVerificationNotifs.first().title
+                newVerificationNotifs.size > 1 -> "${newVerificationNotifs.size} listing verification updates received."
+                else -> null
+            }
+            state = state.copy(
+                sellerListings = merged,
+                notifications = if (newVerificationNotifs.isNotEmpty()) {
+                    newVerificationNotifs + state.notifications
+                } else {
+                    state.notifications
+                },
+                seenVerificationFingerprints = seen.toSet(),
+                pendingSystemNotifications = if (newVerificationNotifs.isNotEmpty()) {
+                    state.pendingSystemNotifications + newVerificationNotifs
+                } else {
+                    state.pendingSystemNotifications
+                },
+                snackbarNotice = nextBanner?.let(::nextNotice) ?: state.snackbarNotice,
+            )
         }
 
         val cloudActivity = runCatching {
@@ -495,6 +574,7 @@ class LandsomeAppStateHolder(
             persistWorkspace()
             state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
         }
+        return newVerificationCount
     }
 
     private fun completeSignIn(signedIn: UserSession.SignedIn, banner: String) {
@@ -547,6 +627,8 @@ class LandsomeAppStateHolder(
             allLocalActiveListings = collectAllActiveLocalListings(),
             reports = accountData.reports,
             notifications = accountData.notifications,
+            seenVerificationFingerprints = accountData.seenVerificationFingerprints,
+            pendingSystemNotifications = emptyList(),
             snackbarNotice = nextNotice(banner),
         )
         persistWorkspace()
@@ -570,6 +652,8 @@ class LandsomeAppStateHolder(
             allLocalActiveListings = collectAllActiveLocalListings(),
             reports = emptyList(),
             notifications = emptyList(),
+            seenVerificationFingerprints = emptySet(),
+            pendingSystemNotifications = emptyList(),
             snackbarNotice = null,
         )
         persistWorkspace()
@@ -636,6 +720,8 @@ class LandsomeAppStateHolder(
             allLocalActiveListings = collectAllActiveLocalListings(),
             reports = emptyList(),
             notifications = emptyList(),
+            seenVerificationFingerprints = emptySet(),
+            pendingSystemNotifications = emptyList(),
             snackbarNotice = nextNotice("Signed out."),
         )
         persistWorkspace()
@@ -676,6 +762,7 @@ class LandsomeAppStateHolder(
         state.sellerListings.forEach { draft ->
             draft.localPhotoPaths.forEach(LocalPhotoManager::deletePhotoFile)
             LocalDocumentManager.deleteDocumentFile(draft.localDocumentPath)
+            draft.effectiveDocuments().forEach { LocalDocumentManager.deleteDocumentFile(it.localPath) }
         }
         accountsMap.remove(uid)
         state = state.copy(
@@ -699,6 +786,8 @@ class LandsomeAppStateHolder(
             allLocalActiveListings = collectAllActiveLocalListings(),
             reports = emptyList(),
             notifications = emptyList(),
+            seenVerificationFingerprints = emptySet(),
+            pendingSystemNotifications = emptyList(),
             snackbarNotice = nextNotice("Account and all local data permanently deleted."),
         )
         workspaceRepository.saveSnapshot(
@@ -812,8 +901,12 @@ class LandsomeAppStateHolder(
             val rawListings = listingsRepository.getListings(ListingFilters(offset = 0))
             val freshListings = hydrateRemoteListingPhotos(rawListings)
             state = state.copy(remoteListings = freshListings, isRefreshingUpdates = false)
-            syncMyListingsFromCloud()
-            syncSubscribedBarangayAlerts(freshListings, state.barangays, notifyIfNone = true)
+            val newVerificationUpdates = syncMyListingsFromCloud()
+            syncSubscribedBarangayAlerts(
+                freshListings,
+                state.barangays,
+                notifyIfNone = newVerificationUpdates == 0,
+            )
         } catch (cancelled: CancellationException) {
             state = state.copy(isRefreshingUpdates = false)
             throw cancelled
@@ -1024,6 +1117,7 @@ class LandsomeAppStateHolder(
                 hasElectricity = cloudPrivate?.hasElectricity ?: baseDetails.hasElectricity,
                 terrain = cloudPrivate?.terrain ?: baseDetails.terrain,
                 cropsOrTrees = cloudPrivate?.cropsOrTrees ?: baseDetails.cropsOrTrees,
+                mapLink = cloudPrivate?.mapLink ?: baseDetails.mapLink,
             )
             state = state.copy(detail = mergedDetails, isDetailLoading = false)
         } catch (cancelled: CancellationException) {
@@ -1210,25 +1304,48 @@ class LandsomeAppStateHolder(
     suspend fun saveSellerListing(draft: SellerListingDraft, publish: Boolean): String? {
         val signedIn = state.session as? UserSession.SignedIn
             ?: return "Sign in to save a listing."
+        val cleanedMapLink = when (val mapCheck = MapLinkValidator.validate(draft.mapLink)) {
+            is MapLinkValidationResult.Valid -> mapCheck.normalizedUrl.orEmpty()
+            is MapLinkValidationResult.Invalid -> return mapCheck.message
+        }
         val cleanedContact = SellerContactInfo(
             phoneNumber = draft.contact.phoneNumber.trim(),
             facebookOrMessenger = draft.contact.facebookOrMessenger.trim(),
         )
         val resolvedBarangayId = resolveServerBarangayId(draft.barangayId)
-        val hasAttachedDoc = !draft.localDocumentPath.isNullOrBlank() || !draft.cloudDocumentPath.isNullOrBlank()
+        val previousDraft = state.sellerListings.firstOrNull { it.id == draft.id }
+        val previousDocs = previousDraft?.effectiveDocuments().orEmpty()
+        val desiredDocs = draft.effectiveDocuments()
+        val previousCloudPaths = previousDocs.mapNotNull { it.cloudStoragePath?.takeIf(String::isNotBlank) }.toSet()
+        val desiredCloudPaths = desiredDocs.mapNotNull { it.cloudStoragePath?.takeIf(String::isNotBlank) }.toSet()
+        val hasNewLocalDoc = desiredDocs.any { it.cloudStoragePath.isNullOrBlank() && !it.localPath.isNullOrBlank() }
+        val removedCloudDoc = previousCloudPaths.any { it !in desiredCloudPaths }
+        val docsChanged = hasNewLocalDoc || removedCloudDoc || previousDocs.size != desiredDocs.size
+        val prevStatus = (previousDraft?.verificationStatus ?: draft.verificationStatus).lowercase().ifBlank { "unverified" }
         val nextVerification = when {
-            !draft.localDocumentPath.isNullOrBlank() -> "pending"
-            draft.verificationStatus.equals("verified", ignoreCase = true) -> "verified"
-            hasAttachedDoc || draft.documentStatus != "Not submitted" -> "pending"
-            else -> "unverified"
+            desiredDocs.isEmpty() -> "unverified"
+            docsChanged || prevStatus in setOf("unverified", "rejected") -> "pending"
+            else -> prevStatus
         }
+        val nextModeratorNote = when {
+            desiredDocs.isEmpty() || docsChanged || prevStatus == "rejected" -> null
+            else -> previousDraft?.moderatorNote ?: draft.moderatorNote
+        }
+        val latestDoc = desiredDocs.lastOrNull()
         val normalized = draft.copy(
             ownerUuid = signedIn.userUuid,
             ownerDisplayName = signedIn.displayName,
             barangayId = resolvedBarangayId,
             contact = cleanedContact,
+            mapLink = cleanedMapLink,
             status = if (publish) "active" else "draft",
             verificationStatus = nextVerification,
+            moderatorNote = nextModeratorNote,
+            documentStatus = latestDoc?.documentType ?: "Not submitted",
+            documents = desiredDocs,
+            localDocumentPath = desiredDocs.lastOrNull { !it.localPath.isNullOrBlank() }?.localPath,
+            documentFileName = latestDoc?.fileName,
+            cloudDocumentPath = latestDoc?.cloudStoragePath,
             updatedAt = Instant.now().toString(),
         )
         if (publish && !normalized.canPublish()) {
@@ -1297,10 +1414,17 @@ class LandsomeAppStateHolder(
             )
         }
 
+        val updatedFingerprints = if (finalDraft.verificationStatus in setOf("pending", "unverified")) {
+            state.seenVerificationFingerprints.filterNot { it.startsWith("${finalDraft.id}|") }.toSet()
+        } else {
+            state.seenVerificationFingerprints
+        }
+
         state = state.copy(
             sellerListings = updatedListings,
             defaultSellerContact = updatedDefaultContact,
             notifications = listOf(notif) + state.notifications,
+            seenVerificationFingerprints = updatedFingerprints,
             isEditorOpen = false,
             editingSellerListingId = null,
             snackbarNotice = nextNotice(if (publish) "Listing published to Landsome!" else "Saved as draft."),
@@ -1396,6 +1520,7 @@ class LandsomeAppStateHolder(
             }
         }
         LocalDocumentManager.deleteDocumentFile(target?.localDocumentPath)
+        target?.effectiveDocuments()?.forEach { LocalDocumentManager.deleteDocumentFile(it.localPath) }
         state = state.copy(
             sellerListings = state.sellerListings.filterNot { it.id == listingId },
             remoteListings = state.remoteListings.filterNot { it.id == listingId },

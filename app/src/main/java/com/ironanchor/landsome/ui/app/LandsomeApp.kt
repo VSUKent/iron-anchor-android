@@ -1,12 +1,16 @@
 package com.ironanchor.landsome.ui.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +45,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,9 +58,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ironanchor.landsome.R
 import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.Listing
+import com.ironanchor.landsome.data.LocalNotificationNotifier
 import com.ironanchor.landsome.data.UserSession
 import com.ironanchor.landsome.ui.auth.LoginScreen
 import com.ironanchor.landsome.ui.auth.ModeChooserScreen
@@ -96,7 +105,54 @@ fun LandsomeApp(
 ) {
     val state = stateHolder.state
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+    var askedNotificationPermission by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        // Permission outcome is optional; in-app Updates tab and toasts always remain active.
+    }
+
+    // Request Android 13+ notification permission once when a signed-in seller enters Seller mode
+    LaunchedEffect(state.rootScreen, state.isSignedIn, state.sellerListings.size) {
+        if (!askedNotificationPermission &&
+            state.isSignedIn &&
+            (state.rootScreen == RootScreen.SellerShell || state.sellerListings.isNotEmpty())
+        ) {
+            askedNotificationPermission = true
+            LocalNotificationNotifier.ensureChannel(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !LocalNotificationNotifier.hasNotificationPermission(context)
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    // Post native Android status-bar notifications whenever verification status changes are detected
+    LaunchedEffect(state.pendingSystemNotifications) {
+        val pending = state.pendingSystemNotifications
+        if (pending.isNotEmpty()) {
+            pending.forEach { item ->
+                LocalNotificationNotifier.notifyVerificationUpdate(context, item)
+            }
+            stateHolder.clearPendingSystemNotifications()
+        }
+    }
+
+    // Check cloud verification updates whenever the user returns to the app
+    DisposableEffect(lifecycleOwner, stateHolder) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { stateHolder.syncVerificationUpdatesOnResume() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Floating bottom snackbar — auto-dismissing, never pushes content at the top
     LaunchedEffect(state.snackbarNotice?.id) {
@@ -523,7 +579,7 @@ private fun LandsomeListingDetailScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = "Sign in to view full details & seller contact",
+                                text = "Sign in to view full details, map guide & seller contact",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -560,6 +616,68 @@ private fun LandsomeListingDetailScreen(
                         }
                         detail.terrain?.let { Text("Terrain: $it", style = MaterialTheme.typography.bodyMedium) }
                         detail.cropsOrTrees?.let { Text("Crops or trees: $it", style = MaterialTheme.typography.bodyMedium) }
+                    }
+
+                    val detailedMapLink = detail.mapLink?.trim()?.takeIf(String::isNotBlank)
+                    if (detailedMapLink != null) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("detail-map-link-card"),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Detailed Map Location Guide",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Provided by the landowner for step-by-step directions.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(detailedMapLink)),
+                                                )
+                                            }.onFailure {
+                                                copyToClipboard(context, "Map link", detailedMapLink)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(999.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("detail-open-map-link"),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_location),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Open Map Guide")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { copyToClipboard(context, "Map link", detailedMapLink) },
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Text("Copy")
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     HorizontalDivider()

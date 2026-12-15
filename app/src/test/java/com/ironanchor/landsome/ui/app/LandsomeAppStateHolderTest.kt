@@ -21,6 +21,7 @@ import com.ironanchor.landsome.data.SellerContactInfo
 import com.ironanchor.landsome.data.SellerListingDraft
 import com.ironanchor.landsome.data.ThemePreference
 import com.ironanchor.landsome.data.UserSession
+import com.ironanchor.landsome.data.VerificationDocumentAttachment
 import com.ironanchor.landsome.data.coarsenCoordinate
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -395,6 +396,201 @@ class LandsomeAppStateHolderTest {
         assertEquals("09175551234", detailOnB.listing.sellerPhone)
         assertEquals("m.me/kentaseo", detailOnB.listing.sellerMessenger)
     }
+
+    @Test
+    fun moderatorApprovalAndRejectionTriggerInAppAndSystemNotificationsWithNotes() = runBlocking {
+        val cloud = FakeCloudListingsGateway()
+        val auth = FakeEmailAuthService()
+        val holder = LandsomeAppStateHolder(
+            MutableStubListingsRepository(),
+            InMemoryWorkspaceRepository(),
+            auth,
+            cloud,
+        )
+        holder.completeOnboarding()
+        assertNull(
+            holder.signInWithGoogleOutcome(
+                GoogleSignInOutcome.Success("Kent", "kent@gmail.com", null, "tok", "nonce"),
+            ),
+        )
+        holder.chooseMode(AppMode.SELLER)
+        holder.loadCatalogAndListings()
+
+        val draft = SellerListingDraft(
+            id = "55555555-5555-4555-8555-000000000001",
+            ownerUuid = "cloud-google-uid-1",
+            ownerDisplayName = "Kent",
+            title = "Guadalupe Corner Lot",
+            transactionType = "sale",
+            price = "900000",
+            areaValue = "400",
+            areaUnit = "square_meter",
+            barangayId = BRGY_1.id,
+            landTypeId = TYPE_1.id,
+            localPhotoPaths = listOf("/tmp/lot.jpg"),
+            documents = listOf(
+                VerificationDocumentAttachment(
+                    id = "doc-1",
+                    documentType = "TCT / OCT Title",
+                    fileName = "title.pdf",
+                    localPath = "/tmp/title.pdf",
+                ),
+            ),
+            exactLatitude = 10.678,
+            exactLongitude = 124.801,
+            contact = SellerContactInfo("09171234567", "m.me/kent"),
+        )
+        assertNull(holder.saveSellerListing(draft, publish = true))
+        assertEquals("pending", holder.state.sellerListings.first().verificationStatus)
+
+        // Simulate moderator rejecting the listing with a note
+        cloud.upserted.replaceAll {
+            if (it.id == draft.id) {
+                it.copy(
+                    verificationStatus = "rejected",
+                    moderatorNote = "Blurry TCT scan — please upload a clearer copy.",
+                )
+            } else {
+                it
+            }
+        }
+        holder.syncVerificationUpdatesOnResume()
+
+        val rejectionNotif = holder.state.notifications.firstOrNull {
+            it.category == "verification" && it.listingId == draft.id && it.title.contains("rejected", ignoreCase = true)
+        }
+        assertNotNull(rejectionNotif)
+        assertTrue(rejectionNotif!!.summary.contains("Blurry TCT scan"))
+        assertTrue(rejectionNotif.openDraftEditor)
+        assertEquals(1, holder.state.pendingSystemNotifications.size)
+        holder.clearPendingSystemNotifications()
+
+        // Second sync with identical status/note does NOT duplicate notification
+        val countAfterReject = holder.state.notifications.size
+        holder.syncVerificationUpdatesOnResume()
+        assertEquals(countAfterReject, holder.state.notifications.size)
+        assertTrue(holder.state.pendingSystemNotifications.isEmpty())
+
+        // Simulate moderator later approving the listing
+        cloud.upserted.replaceAll {
+            if (it.id == draft.id) {
+                it.copy(
+                    verificationStatus = "verified",
+                    moderatorNote = "Title verified against Tax Declaration.",
+                )
+            } else {
+                it
+            }
+        }
+        holder.syncVerificationUpdatesOnResume()
+
+        val approvalNotif = holder.state.notifications.firstOrNull {
+            it.category == "verification" && it.listingId == draft.id && it.title.contains("Approved", ignoreCase = true)
+        }
+        assertNotNull(approvalNotif)
+        assertTrue(approvalNotif!!.summary.contains("Title verified against Tax Declaration."))
+        assertFalse(approvalNotif.openDraftEditor)
+        assertEquals(1, holder.state.pendingSystemNotifications.size)
+    }
+
+    @Test
+    fun multiDocumentEditingUpdatesVerificationStatusAndValidatesMapLink() = runBlocking {
+        val cloud = FakeCloudListingsGateway()
+        val auth = FakeEmailAuthService()
+        val repo = MutableStubListingsRepository()
+        val holder = LandsomeAppStateHolder(repo, InMemoryWorkspaceRepository(), auth, cloud)
+        holder.completeOnboarding()
+        assertNull(
+            holder.signInWithGoogleOutcome(
+                GoogleSignInOutcome.Success("Kent", "kent@gmail.com", null, "tok", "nonce"),
+            ),
+        )
+        holder.chooseMode(AppMode.SELLER)
+        holder.loadCatalogAndListings()
+
+        val baseDraft = SellerListingDraft(
+            id = "66666666-6666-4666-8666-000000000001",
+            ownerUuid = "cloud-google-uid-1",
+            ownerDisplayName = "Kent",
+            title = "Pangasugan Farm Lot",
+            transactionType = "rent",
+            price = "12000",
+            pricePeriod = "month",
+            areaValue = "1.0",
+            areaUnit = "hectare",
+            barangayId = BRGY_1.id,
+            landTypeId = TYPE_1.id,
+            localPhotoPaths = listOf("/tmp/farm.jpg"),
+            exactLatitude = 10.678,
+            exactLongitude = 124.801,
+            contact = SellerContactInfo("09171234567", ""),
+            mapLink = "http://not-https-or-map.example.com",
+        )
+
+        // Invalid map link is blocked
+        assertNotNull(holder.saveSellerListing(baseDraft, publish = true))
+
+        // Valid Google Maps link + 2 credentials saves cleanly and queues pending
+        val docA = VerificationDocumentAttachment(
+            id = "doc-a",
+            documentType = "TCT / OCT Title",
+            fileName = "tct.pdf",
+            cloudStoragePath = "${baseDraft.id}/doc_a.pdf",
+        )
+        val docB = VerificationDocumentAttachment(
+            id = "doc-b",
+            documentType = "Tax Declaration",
+            fileName = "taxdec.jpg",
+            localPath = "/tmp/taxdec.jpg",
+        )
+        val validDraft = baseDraft.copy(
+            mapLink = "https://maps.app.goo.gl/BaybayLot123",
+            documents = listOf(docA, docB),
+        )
+        assertNull(holder.saveSellerListing(validDraft, publish = true))
+        val savedPending = holder.state.sellerListings.first()
+        assertEquals("pending", savedPending.verificationStatus)
+        assertEquals(2, savedPending.documents.size)
+        assertEquals("https://maps.app.goo.gl/BaybayLot123", savedPending.mapLink)
+
+        // Simulate verified listing: editing price without changing credentials preserves Verified status
+        cloud.upserted.replaceAll {
+            if (it.id == baseDraft.id) {
+                it.copy(
+                    verificationStatus = "verified",
+                    moderatorNote = "Verified clean",
+                    documents = listOf(
+                        docA,
+                        docB.copy(localPath = null, cloudStoragePath = "${baseDraft.id}/doc_b.jpg"),
+                    ),
+                )
+            } else {
+                it
+            }
+        }
+        holder.syncVerificationUpdatesOnResume()
+        val verifiedDraft = holder.state.sellerListings.first()
+        assertEquals("verified", verifiedDraft.verificationStatus)
+
+        assertNull(holder.saveSellerListing(verifiedDraft.copy(price = "13500"), publish = true))
+        assertEquals("verified", holder.state.sellerListings.first().verificationStatus)
+
+        // Removing 1 document from a Verified listing downgrades to pending for re-verification
+        val oneDocLeft = holder.state.sellerListings.first().copy(
+            documents = listOf(docA),
+        )
+        assertNull(holder.saveSellerListing(oneDocLeft, publish = true))
+        assertEquals("pending", holder.state.sellerListings.first().verificationStatus)
+
+        // Removing ALL documents resets to unverified
+        val zeroDocs = holder.state.sellerListings.first().copy(
+            documents = emptyList(),
+            localDocumentPath = null,
+            cloudDocumentPath = null,
+        )
+        assertNull(holder.saveSellerListing(zeroDocs, publish = true))
+        assertEquals("unverified", holder.state.sellerListings.first().verificationStatus)
+    }
 }
 
 private val BRGY_1 = CatalogEntry("11111111-1111-4111-8111-000000000001", "Guadalupe")
@@ -521,6 +717,7 @@ private class FakeCloudListingsGateway : CloudListingsGateway {
         val draft = upserted.firstOrNull { it.id == listingId } ?: return null
         return CloudPrivateDetails(
             description = draft.description,
+            mapLink = draft.mapLink.takeIf(String::isNotBlank),
             sellerDisplayName = draft.ownerDisplayName,
             sellerPhone = draft.contact.phoneNumber,
             sellerMessenger = draft.contact.facebookOrMessenger,
