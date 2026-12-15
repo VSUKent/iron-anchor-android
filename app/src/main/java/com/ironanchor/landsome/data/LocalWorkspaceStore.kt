@@ -7,6 +7,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 enum class AuthProvider {
@@ -71,6 +72,10 @@ data class SellerListingDraft(
     val terrain: String = "",
     val cropsOrTrees: String = "",
     val documentStatus: String = "Not submitted",
+    val localDocumentPath: String? = null,
+    val documentFileName: String? = null,
+    val cloudDocumentPath: String? = null,
+    val moderatorNote: String? = null,
     val localPhotoPaths: List<String> = emptyList(),
     val contact: SellerContactInfo = SellerContactInfo(),
     val exactLatitude: Double? = null,
@@ -213,25 +218,82 @@ class InMemoryWorkspaceRepository(
     }
 }
 
-class PrefsWorkspaceRepository(context: Context) : WorkspaceRepository {
+class PrefsWorkspaceRepository(
+    context: Context,
+    private val tokenVault: TokenVault = AndroidKeystoreTokenVault(context.applicationContext),
+) : WorkspaceRepository {
     private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "landsome-workspace-io").apply { isDaemon = true }
+    }
 
     override fun loadSnapshot(): WorkspaceSnapshot {
         val raw = prefs.getString(KEY_SNAPSHOT, null) ?: return WorkspaceSnapshot()
-        return try {
+        val decoded = try {
             WorkspaceJsonCodec.decode(raw)
         } catch (_: JSONException) {
-            WorkspaceSnapshot()
+            return WorkspaceSnapshot()
         }
+        val signedIn = decoded.session as? UserSession.SignedIn ?: return decoded
+        val vaultTokens = tokenVault.loadTokens(signedIn.userUuid)
+        if (vaultTokens.hasAnyToken()) {
+            return decoded.copy(
+                session = signedIn.copy(
+                    accessToken = vaultTokens.accessToken ?: signedIn.accessToken,
+                    refreshToken = vaultTokens.refreshToken ?: signedIn.refreshToken,
+                    expiresAtEpochSec = vaultTokens.expiresAtEpochSec ?: signedIn.expiresAtEpochSec,
+                ),
+            )
+        }
+        // Seamless one-time migration of legacy plaintext tokens into Android Keystore vault
+        if (!signedIn.accessToken.isNullOrBlank() || !signedIn.refreshToken.isNullOrBlank()) {
+            tokenVault.saveTokens(
+                signedIn.userUuid,
+                AuthTokens(
+                    accessToken = signedIn.accessToken,
+                    refreshToken = signedIn.refreshToken,
+                    expiresAtEpochSec = signedIn.expiresAtEpochSec,
+                ),
+            )
+            saveSnapshot(decoded)
+        }
+        return decoded
     }
 
     override fun saveSnapshot(snapshot: WorkspaceSnapshot) {
-        prefs.edit().putString(KEY_SNAPSHOT, WorkspaceJsonCodec.encode(snapshot)).apply()
+        val signedIn = snapshot.session as? UserSession.SignedIn
+        val redacted = if (signedIn != null) {
+            snapshot.copy(
+                session = signedIn.copy(
+                    accessToken = null,
+                    refreshToken = null,
+                    expiresAtEpochSec = null,
+                ),
+            )
+        } else {
+            snapshot
+        }
+        ioExecutor.execute {
+            if (signedIn != null) {
+                tokenVault.saveTokens(
+                    signedIn.userUuid,
+                    AuthTokens(
+                        accessToken = signedIn.accessToken,
+                        refreshToken = signedIn.refreshToken,
+                        expiresAtEpochSec = signedIn.expiresAtEpochSec,
+                    ),
+                )
+            }
+            prefs.edit().putString(KEY_SNAPSHOT, WorkspaceJsonCodec.encode(redacted)).apply()
+        }
     }
 
     override fun clearAll() {
-        prefs.edit().remove(KEY_SNAPSHOT).apply()
+        ioExecutor.execute {
+            tokenVault.clearAll()
+            prefs.edit().remove(KEY_SNAPSHOT).apply()
+        }
     }
 
     private companion object {
@@ -401,6 +463,10 @@ internal object WorkspaceJsonCodec {
         .put("terrain", item.terrain)
         .put("cropsOrTrees", item.cropsOrTrees)
         .put("documentStatus", item.documentStatus)
+        .put("localDocumentPath", item.localDocumentPath ?: JSONObject.NULL)
+        .put("documentFileName", item.documentFileName ?: JSONObject.NULL)
+        .put("cloudDocumentPath", item.cloudDocumentPath ?: JSONObject.NULL)
+        .put("moderatorNote", item.moderatorNote ?: JSONObject.NULL)
         .put("localPhotoPaths", JSONArray(item.localPhotoPaths))
         .put("contact", encodeContact(item.contact))
         .put("exactLatitude", item.exactLatitude ?: JSONObject.NULL)
@@ -429,6 +495,10 @@ internal object WorkspaceJsonCodec {
         terrain = obj.optString("terrain"),
         cropsOrTrees = obj.optString("cropsOrTrees"),
         documentStatus = obj.optString("documentStatus").ifBlank { "Not submitted" },
+        localDocumentPath = obj.optNullableString("localDocumentPath"),
+        documentFileName = obj.optNullableString("documentFileName"),
+        cloudDocumentPath = obj.optNullableString("cloudDocumentPath"),
+        moderatorNote = obj.optNullableString("moderatorNote"),
         localPhotoPaths = obj.optJSONArray("localPhotoPaths").toStringList(),
         contact = decodeContact(obj.optJSONObject("contact")),
         exactLatitude = obj.optNullableDouble("exactLatitude"),

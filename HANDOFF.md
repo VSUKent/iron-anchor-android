@@ -1,7 +1,18 @@
 # Iron Anchor Android Handoff
 
-Status: Landsome v3 ready for CSIT 105 LE3 Internal Testing — full v3 UX, Dark/Light/System theme mode, edge-to-edge status-bar insets, per-account isolation, live Google Sign-In & Supabase Auth/Forgot Password, Tarsier mascot onboarding, bottom nav + floating snackbars, maximizable OSMDroid maps, 92 Baybay barangays, Data Privacy account deletion + backup exclusions, and interactive Updates verified and pushed to `main`
-Date: 2026-12-14
+Status: Landsome v3 + Cloud Sync + Private Document Uploads + Web Moderation Console + Server-Side Account Deletion + Keystore Token Encryption verified and ready for CSIT 105 LE3 Internal Testing (`versionCode=1`)
+Date: 2026-12-15
+
+## Latest upgrades (2026-12-15)
+
+- **Private Document Verification Uploads (`data/LocalDocumentManager.kt`, `data/SupabaseListingsSyncService.kt`, `ui/seller/SellerScreens.kt`)**: Sellers can attach PDF/JPEG/PNG Land Titles (TCT/OCT) or Tax Declarations (max 20 MB), uploaded into the private Supabase `listing-documents` bucket, registered in `public.listing_documents`, and queued as `pending` in `public.listing_verifications`. Moderator approval/rejection notes display directly in the seller's listing card and editor.
+- **Full Cloud Activity Sync**: Favorites (`public.favorites`), Baybay barangay alert subscriptions (`public.barangay_alerts`), and fraud reports (`public.listing_reports`) now sync with Supabase across sign-ins and devices.
+- **Real Server-Side Account Deletion**: Profile's confirmed `DELETE` flow invokes the live Supabase Edge Function `delete-account` (`verify_jwt: true`) to archive cloud listings, delete owned storage files, and remove the Supabase Auth account before wiping local data and tokens.
+- **Security & Performance Hardening**:
+  - Supabase access/refresh tokens encrypted at rest via `AndroidKeystoreTokenVault` (`AES/GCM/NoPadding`, excluded from Auto Backup & device transfer alongside `listing_documents/`).
+  - Workspace JSON persistence moved off the main thread onto a dedicated IO executor.
+  - Bounded Coil memory (20%) & disk (50 MB) caches + crossfade, bounded OSMDroid tile cache (40 MB max / 25 MB trim), and server-side `q` title search query parameter.
+- **Companion Web Moderator Console**: Role-gated `/moderation` dashboard live on `https://iron-anchor-web.vercel.app/moderation` for reviewing private signed document links, awarding Verified badges, resolving fraud reports, and managing team roles (`moderator` / `administrator`).
 
 ## Current state
 

@@ -100,4 +100,10 @@ class ListingApiContractTest {
     fun backendErrorWithoutFeedbackUsesHttpStatus() {
         assertEquals("Request failed with status 502.", apiFailureMessage(502, null, null))
     }
+
+    @Test
+    fun listingsSearchPathEncodesServerSideSearchQuery() {
+        val path = listingsSearchPath(ListingFilters(searchQuery = "Coconut Farm", transactionType = "sale"))
+        assertEquals("listings?limit=20&offset=0&q=Coconut+Farm&transaction_type=sale", path)
+    }
 }

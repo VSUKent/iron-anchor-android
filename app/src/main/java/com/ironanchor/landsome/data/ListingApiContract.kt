@@ -7,6 +7,7 @@ internal const val LISTINGS_PAGE_SIZE = 20
 
 internal fun listingsSearchPath(filters: ListingFilters): String {
     val query = mutableListOf("limit=$LISTINGS_PAGE_SIZE", "offset=${filters.offset}")
+    filters.searchQuery?.trim()?.takeIf(String::isNotEmpty)?.let { query += "q=${it.urlEncoded()}" }
     filters.transactionType?.let { query += "transaction_type=${it.urlEncoded()}" }
     filters.barangayId?.let { query += "barangay_uuid=${it.urlEncoded()}" }
     filters.landTypeId?.let { query += "land_type_uuid=${it.urlEncoded()}" }

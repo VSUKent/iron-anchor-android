@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
    Auto Backup policy (API 26–30).
-   Excludes per-account local workspace data and locally saved land photos
-   to honor Data Privacy account deletion and prevent cross-device leakage.
+   Excludes per-account local workspace data, encrypted auth tokens, saved land photos,
+   and private verification documents to honor Data Privacy and prevent cross-device leakage.
 -->
 <full-backup-content>
     <exclude domain="sharedpref" path="landsome_local_workspace.xml" />
+    <exclude domain="sharedpref" path="landsome_secure_tokens.xml" />
     <exclude domain="file" path="listing_photos/" />
+    <exclude domain="file" path="listing_documents/" />
 </full-backup-content>

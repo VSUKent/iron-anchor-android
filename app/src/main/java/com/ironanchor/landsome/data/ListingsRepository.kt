@@ -50,6 +50,7 @@ data class ListingDetails(
 data class ListingPhoto(val id: String, val storagePath: String, val displayOrder: Int)
 
 data class ListingFilters(
+    val searchQuery: String? = null,
     val transactionType: String? = null,
     val barangayId: String? = null,
     val landTypeId: String? = null,

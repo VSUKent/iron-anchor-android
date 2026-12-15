@@ -674,6 +674,7 @@ fun BuyerSearchTab(
                         invalidPriceInput = false
                         onApplyFilters(
                             state.filters.copy(
+                                searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
                                 minPrice = validation.minimum,
                                 maxPrice = validation.maximum,
                             ),

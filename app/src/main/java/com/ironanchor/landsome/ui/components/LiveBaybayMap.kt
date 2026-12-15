@@ -101,6 +101,8 @@ private object OsmMapBootstrap {
             val tileCache = File(basePath, "tiles").apply { mkdirs() }
             config.osmdroidBasePath = basePath
             config.osmdroidTileCache = tileCache
+            config.tileFileSystemCacheMaxBytes = 40L * 1024L * 1024L
+            config.tileFileSystemCacheTrimBytes = 25L * 1024L * 1024L
             configured = true
         }
     }
