@@ -64,7 +64,9 @@ import coil.compose.AsyncImage
 import com.ironanchor.landsome.R
 import com.ironanchor.landsome.data.BaybayBarangays
 import com.ironanchor.landsome.data.CatalogEntry
+import com.ironanchor.landsome.data.DocumentImportOutcome
 import com.ironanchor.landsome.data.GeoPointData
+import com.ironanchor.landsome.data.LocalDocumentManager
 import com.ironanchor.landsome.data.LocalPhotoManager
 import com.ironanchor.landsome.data.PendingCameraCapture
 import com.ironanchor.landsome.data.SellerContactInfo
@@ -72,6 +74,7 @@ import com.ironanchor.landsome.data.SellerListingDraft
 import com.ironanchor.landsome.data.WorkspaceNotification
 import com.ironanchor.landsome.ui.app.LandsomeUiState
 import com.ironanchor.landsome.ui.components.BarangayPickerDialog
+import com.ironanchor.landsome.ui.components.FullscreenPhotoViewerDialog
 import com.ironanchor.landsome.ui.components.LandPhotoFrame
 import com.ironanchor.landsome.ui.components.MapLocationPicker
 import com.ironanchor.landsome.ui.components.VerificationBadge
@@ -261,6 +264,21 @@ fun SellerMyPostsTab(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.primary,
                             )
+
+                            if (!draft.moderatorNote.isNullOrBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = "Moderator note: ${draft.moderatorNote}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    )
+                                }
+                            }
 
                             LandPhotoFrame(
                                 title = asListing.title,
@@ -658,6 +676,10 @@ fun ListingEditorScreen(
     var terrain by remember(initialDraft) { mutableStateOf(initialDraft?.terrain.orEmpty()) }
     var cropsOrTrees by remember(initialDraft) { mutableStateOf(initialDraft?.cropsOrTrees.orEmpty()) }
     var documentStatus by remember(initialDraft) { mutableStateOf(initialDraft?.documentStatus ?: "Not submitted") }
+    var localDocumentPath by remember(initialDraft) { mutableStateOf(initialDraft?.localDocumentPath) }
+    var documentFileName by remember(initialDraft) { mutableStateOf(initialDraft?.documentFileName) }
+    val cloudDocumentPath = initialDraft?.cloudDocumentPath
+    var isImportingDocument by remember { mutableStateOf(false) }
     var localPhotoPaths by remember(initialDraft) { mutableStateOf(initialDraft?.localPhotoPaths ?: emptyList()) }
     var contactPhone by remember(initialDraft, ownerUuid, defaultContact) {
         mutableStateOf(
@@ -682,6 +704,7 @@ fun ListingEditorScreen(
     }
 
     var showBarangayPicker by remember { mutableStateOf(false) }
+    var previewPhotoIndex by remember { mutableStateOf<Int?>(null) }
     var landTypeMenuOpen by remember { mutableStateOf(false) }
     var pendingCapture by remember { mutableStateOf<PendingCameraCapture?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -722,6 +745,30 @@ fun ListingEditorScreen(
         }
     }
 
+    val documentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            isImportingDocument = true
+            when (val outcome = LocalDocumentManager.importDocumentUri(context, uri)) {
+                is DocumentImportOutcome.Success -> {
+                    LocalDocumentManager.deleteDocumentFile(localDocumentPath)
+                    localDocumentPath = outcome.document.localPath
+                    documentFileName = outcome.document.displayName
+                    if (documentStatus == "Not submitted") {
+                        documentStatus = "TCT / Title attached"
+                    }
+                    errorMessage = null
+                }
+                is DocumentImportOutcome.Error -> {
+                    errorMessage = outcome.message
+                }
+            }
+            isImportingDocument = false
+        }
+    }
+
     val selectedBarangayName = barangays.firstOrNull { it.id == barangayId }?.name
     val cameraFocusHint = BaybayBarangays.approxCenterFor(selectedBarangayName)
     val docOptions = listOf("Not submitted", "Tax Declaration attached", "TCT / Title attached")
@@ -747,6 +794,10 @@ fun ListingEditorScreen(
         terrain = terrain.trim(),
         cropsOrTrees = cropsOrTrees.trim(),
         documentStatus = documentStatus,
+        localDocumentPath = localDocumentPath,
+        documentFileName = documentFileName,
+        cloudDocumentPath = cloudDocumentPath,
+        moderatorNote = initialDraft?.moderatorNote,
         localPhotoPaths = localPhotoPaths,
         contact = SellerContactInfo(
             phoneNumber = contactPhone.trim(),
@@ -958,11 +1009,12 @@ fun ListingEditorScreen(
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                localPhotoPaths.forEach { path ->
+                localPhotoPaths.forEachIndexed { index, path ->
                     Box(
                         modifier = Modifier
                             .size(96.dp)
-                            .clip(RoundedCornerShape(12.dp)),
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { previewPhotoIndex = index },
                     ) {
                         AsyncImage(
                             model = if (path.startsWith("http://", ignoreCase = true) ||
@@ -1078,7 +1130,12 @@ fun ListingEditorScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        Text("Document Status (for Moderator Verification)", style = MaterialTheme.typography.titleSmall)
+        Text("Document Verification (Private · Moderator Only)", style = MaterialTheme.typography.titleSmall)
+        Text(
+            text = "Attach a PDF or photo of your Land Title (TCT/OCT) or Tax Declaration (max 20 MB). Stored privately for Landsome moderators — never shown to buyers.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1090,6 +1147,75 @@ fun ListingEditorScreen(
                     selected = documentStatus == option,
                     onClick = { documentStatus = option },
                     label = { Text(option.substringBefore(" attached")) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedButton(
+                enabled = !isImportingDocument && !isSaving,
+                onClick = {
+                    documentLauncher.launch(arrayOf("application/pdf", "image/jpeg", "image/png"))
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("attach-verification-document"),
+            ) {
+                Text(
+                    text = when {
+                        isImportingDocument -> "Importing document..."
+                        !localDocumentPath.isNullOrBlank() -> "Replace attached document"
+                        !cloudDocumentPath.isNullOrBlank() -> "Upload updated document"
+                        else -> "Attach Title / Tax Dec (PDF or Photo)"
+                    },
+                )
+            }
+            if (!localDocumentPath.isNullOrBlank()) {
+                TextButton(
+                    onClick = {
+                        LocalDocumentManager.deleteDocumentFile(localDocumentPath)
+                        localDocumentPath = null
+                        documentFileName = cloudDocumentPath?.substringAfterLast('/')
+                    },
+                ) {
+                    Text("Remove")
+                }
+            }
+        }
+        val activeDocLabel = when {
+            !localDocumentPath.isNullOrBlank() -> "Ready to upload: ${documentFileName ?: "Selected document"}"
+            !cloudDocumentPath.isNullOrBlank() -> "Uploaded privately: ${documentFileName ?: cloudDocumentPath.substringAfterLast('/')}"
+            else -> null
+        }
+        if (activeDocLabel != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = activeDocLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            }
+        }
+        if (!initialDraft?.moderatorNote.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Moderator note: ${initialDraft?.moderatorNote}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 )
             }
         }
@@ -1157,6 +1283,15 @@ fun ListingEditorScreen(
                 errorMessage = null
             },
             onDismiss = { showBarangayPicker = false },
+        )
+    }
+
+    previewPhotoIndex?.let { startIndex ->
+        FullscreenPhotoViewerDialog(
+            title = title.ifBlank { "Uploaded Land Photo" },
+            photoPaths = localPhotoPaths,
+            initialIndex = startIndex,
+            onDismiss = { previewPhotoIndex = null },
         )
     }
 }

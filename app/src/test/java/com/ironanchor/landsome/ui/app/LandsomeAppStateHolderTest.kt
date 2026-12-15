@@ -7,6 +7,7 @@ import com.ironanchor.landsome.data.CloudListingSyncResult
 import com.ironanchor.landsome.data.CloudListingsGateway
 import com.ironanchor.landsome.data.CloudMutationResult
 import com.ironanchor.landsome.data.CloudPrivateDetails
+import com.ironanchor.landsome.data.CloudUserActivity
 import com.ironanchor.landsome.data.EmailAuthOutcome
 import com.ironanchor.landsome.data.EmailAuthService
 import com.ironanchor.landsome.data.GoogleSignInOutcome
@@ -266,6 +267,59 @@ class LandsomeAppStateHolderTest {
     }
 
     @Test
+    fun attachedDocumentSubmitsPendingVerificationAndCloudAccountDeletionInvokesGateway() = runBlocking {
+        val cloud = FakeCloudListingsGateway().apply {
+            cloudActivity = CloudUserActivity(
+                favoriteListingIds = setOf(REMOTE_LISTING_1.id),
+                subscribedBarangayIds = setOf(BRGY_1.id),
+            )
+        }
+        val holder = LandsomeAppStateHolder(
+            MutableStubListingsRepository(),
+            InMemoryWorkspaceRepository(),
+            FakeEmailAuthService(),
+            cloud,
+        )
+        holder.completeOnboarding()
+        val err = holder.signInWithGoogleOutcome(
+            GoogleSignInOutcome.Success("Kent", "kent@gmail.com", null, "id-tok", "nonce"),
+        )
+        assertNull(err)
+        // Cloud activity (favorites & barangay alerts) merged automatically on sign-in
+        assertTrue(REMOTE_LISTING_1.id in holder.state.favoriteListingIds)
+        assertTrue(BRGY_1.id in holder.state.subscribedBarangayIds)
+
+        holder.chooseMode(AppMode.SELLER)
+        holder.loadCatalogAndListings()
+        val draft = SellerListingDraft(
+            id = "44444444-4444-4444-8444-000000000099",
+            ownerUuid = "cloud-google-uid-1",
+            ownerDisplayName = "Kent",
+            title = "Titled Rice Parcel",
+            transactionType = "sale",
+            price = "1200000",
+            areaValue = "1.2",
+            areaUnit = "hectare",
+            barangayId = BRGY_1.id,
+            landTypeId = TYPE_1.id,
+            localPhotoPaths = listOf("/tmp/rice.jpg"),
+            localDocumentPath = "/tmp/tct.pdf",
+            documentFileName = "tct.pdf",
+            documentStatus = "TCT / Title attached",
+            exactLatitude = 10.678,
+            exactLongitude = 124.801,
+            contact = SellerContactInfo("09171234567", "m.me/kent"),
+        )
+        assertNull(holder.saveSellerListing(draft, publish = true))
+        assertEquals("pending", holder.state.sellerListings.first().verificationStatus)
+
+        val deleteErr = holder.deleteCurrentAccountWithCloud()
+        assertNull(deleteErr)
+        assertEquals(1, cloud.deletedAccountCalls)
+        assertEquals(UserSession.SignedOut, holder.state.session)
+    }
+
+    @Test
     fun googleSignInExchangesTokenAndSyncsListingsAndContactAcrossDevices() = runBlocking {
         val cloud = FakeCloudListingsGateway()
         val auth = FakeEmailAuthService()
@@ -457,6 +511,8 @@ private class MutableStubListingsRepository : ListingsRepository {
 
 private class FakeCloudListingsGateway : CloudListingsGateway {
     val upserted = mutableListOf<SellerListingDraft>()
+    var cloudActivity: CloudUserActivity? = null
+    var deletedAccountCalls: Int = 0
 
     override suspend fun fetchPublicPhotosByListingIds(listingIds: List<String>): Map<String, List<String>> =
         upserted.filter { it.id in listingIds }.associate { it.id to it.localPhotoPaths }
@@ -506,4 +562,14 @@ private class FakeCloudListingsGateway : CloudListingsGateway {
         ownerUuid: String,
         accessToken: String,
     ): CloudMutationResult = CloudMutationResult.Success
+
+    override suspend fun fetchUserActivity(
+        userUuid: String,
+        accessToken: String,
+    ): CloudUserActivity? = cloudActivity
+
+    override suspend fun deleteAccount(accessToken: String): CloudMutationResult {
+        deletedAccountCalls += 1
+        return CloudMutationResult.Success
+    }
 }

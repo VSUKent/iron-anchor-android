@@ -28,6 +28,11 @@ data class CloudPrivateDetails(
     val sellerMessenger: String? = null,
 )
 
+data class CloudUserActivity(
+    val favoriteListingIds: Set<String> = emptySet(),
+    val subscribedBarangayIds: Set<String> = emptySet(),
+)
+
 sealed class CloudListingSyncResult {
     data class Success(val syncedDraft: SellerListingDraft) : CloudListingSyncResult()
     data class Failure(val message: String, val isAuthError: Boolean = false) : CloudListingSyncResult()
@@ -65,6 +70,36 @@ interface CloudListingsGateway {
         ownerUuid: String,
         accessToken: String,
     ): CloudMutationResult
+
+    suspend fun fetchUserActivity(
+        userUuid: String,
+        accessToken: String,
+    ): CloudUserActivity? = null
+
+    suspend fun setFavorite(
+        userUuid: String,
+        listingId: String,
+        isFavorite: Boolean,
+        accessToken: String,
+    ): CloudMutationResult = CloudMutationResult.Success
+
+    suspend fun setBarangayAlert(
+        userUuid: String,
+        barangayId: String,
+        isEnabled: Boolean,
+        accessToken: String,
+    ): CloudMutationResult = CloudMutationResult.Success
+
+    suspend fun submitListingReport(
+        reporterUuid: String,
+        listingId: String,
+        reason: String,
+        description: String,
+        accessToken: String,
+    ): CloudMutationResult = CloudMutationResult.Success
+
+    suspend fun deleteAccount(accessToken: String): CloudMutationResult =
+        CloudMutationResult.Success
 }
 
 internal object CloudListingsGatewayProvider {
@@ -222,8 +257,13 @@ class SupabaseListingsSyncService internal constructor(
             accessToken = accessToken,
         )
         val verificationsById = fetchKeyedMap(
-            path = "rest/v1/listing_verifications?select=listing_uuid,status" +
+            path = "rest/v1/listing_verifications?select=listing_uuid,status,moderator_note" +
                 "&listing_uuid=in.($idFilter)&archived_at=is.null",
+            accessToken = accessToken,
+        )
+        val documentsById = fetchKeyedMap(
+            path = "rest/v1/listing_documents?select=listing_uuid,document_type,storage_path" +
+                "&listing_uuid=in.($idFilter)&archived_at=is.null&order=created_at.desc",
             accessToken = accessToken,
         )
         val photosById = LinkedHashMap<String, MutableList<String>>()
@@ -254,8 +294,16 @@ class SupabaseListingsSyncService internal constructor(
             val loc = locationsById[lid]
             val det = detailsById[lid]
             val ver = verificationsById[lid]
+            val doc = documentsById[lid]
             val exactLat = loc?.optNullableDouble("exact_latitude") ?: row.optNullableDouble("public_latitude")
             val exactLon = loc?.optNullableDouble("exact_longitude") ?: row.optNullableDouble("public_longitude")
+            val cloudDocPath = doc?.optNullableString("storage_path")
+            val docType = doc?.optNullableString("document_type")
+            val docStatus = when {
+                !docType.isNullOrBlank() -> docType
+                !cloudDocPath.isNullOrBlank() -> "Document uploaded"
+                else -> "Not submitted"
+            }
             drafts += SellerListingDraft(
                 id = lid,
                 ownerUuid = row.optString("owner_uuid").ifBlank { ownerUuid },
@@ -276,6 +324,10 @@ class SupabaseListingsSyncService internal constructor(
                 hasElectricity = det?.optBoolean("has_electricity", false) ?: false,
                 terrain = det?.optNullableString("terrain").orEmpty(),
                 cropsOrTrees = det?.optNullableString("crops_or_trees").orEmpty(),
+                documentStatus = docStatus,
+                documentFileName = cloudDocPath?.substringAfterLast('/'),
+                cloudDocumentPath = cloudDocPath,
+                moderatorNote = ver?.optNullableString("moderator_note"),
                 localPhotoPaths = photosById[lid].orEmpty(),
                 contact = SellerContactInfo(
                     phoneNumber = det?.optNullableString("seller_phone").orEmpty(),
@@ -525,10 +577,85 @@ class SupabaseListingsSyncService internal constructor(
             }
         }
 
+        // 6. Upload private supporting verification document (if newly attached) and submit 'pending' verification
+        var syncedCloudDocPath = draft.cloudDocumentPath
+        var syncedVerificationStatus = draft.verificationStatus
+        val localDocPath = draft.localDocumentPath?.takeIf(String::isNotBlank)
+        if (localDocPath != null) {
+            val docBytes = fileBytesReader(localDocPath)
+            if (docBytes == null || docBytes.isEmpty()) {
+                return@withContext CloudListingSyncResult.Failure("Could not read the attached verification document.")
+            }
+            val mimeType = LocalDocumentManager.mimeTypeForPath(localDocPath)
+            val ext = when (mimeType) {
+                "application/pdf" -> "pdf"
+                "image/png" -> "png"
+                else -> "jpg"
+            }
+            val docStoragePath = "$listingId/doc_${UUID.randomUUID()}.$ext"
+            val docUploadRes = uploadBinary(
+                path = "storage/v1/object/$LISTING_DOCUMENTS_BUCKET/$docStoragePath",
+                bytes = docBytes,
+                contentType = mimeType,
+                accessToken = accessToken,
+            )
+            if (docUploadRes is RawResult.Err) {
+                return@withContext CloudListingSyncResult.Failure(docUploadRes.message, docUploadRes.isAuthError)
+            }
+            val docTypeLabel = draft.documentStatus
+                .takeIf { it.isNotBlank() && !it.equals("Not submitted", ignoreCase = true) }
+                ?: "Supporting Document"
+            val docInsertRes = requestJson(
+                method = "POST",
+                path = "rest/v1/listing_documents",
+                accessToken = accessToken,
+                body = JSONObject()
+                    .put("listing_document_uuid", UUID.randomUUID().toString())
+                    .put("listing_uuid", listingId)
+                    .put("submitted_by_uuid", ownerUuid)
+                    .put("document_type", docTypeLabel)
+                    .put("storage_path", docStoragePath)
+                    .put("updated_at", nowIso)
+                    .toString(),
+                prefer = "return=minimal",
+            )
+            if (docInsertRes is RawResult.Err) {
+                return@withContext CloudListingSyncResult.Failure(docInsertRes.message, docInsertRes.isAuthError)
+            }
+            syncedCloudDocPath = docStoragePath
+
+            // Submit listing_verifications = 'pending' (RLS allows owner pending only when document exists)
+            val pendingPatch = JSONObject()
+                .put("status", "pending")
+                .put("reviewed_by_uuid", JSONObject.NULL)
+                .put("reviewed_at", JSONObject.NULL)
+                .put("updated_at", nowIso)
+            val pendingInsert = JSONObject()
+                .put("listing_verification_uuid", UUID.randomUUID().toString())
+                .put("listing_uuid", listingId)
+                .put("status", "pending")
+                .put("reviewed_by_uuid", JSONObject.NULL)
+                .put("reviewed_at", JSONObject.NULL)
+                .put("updated_at", nowIso)
+            val verErr = patchOrInsertChild(
+                table = "listing_verifications",
+                listingId = listingId,
+                patchPayload = pendingPatch,
+                insertPayload = pendingInsert,
+                accessToken = accessToken,
+            )
+            if (verErr == null) {
+                syncedVerificationStatus = "pending"
+            }
+        }
+
         CloudListingSyncResult.Success(
             syncedDraft = draft.copy(
                 id = listingId,
                 status = if (publish) "active" else "draft",
+                verificationStatus = syncedVerificationStatus,
+                localDocumentPath = null,
+                cloudDocumentPath = syncedCloudDocPath,
                 localPhotoPaths = if (finalPhotoUrls.isNotEmpty()) finalPhotoUrls else draft.localPhotoPaths,
                 updatedAt = nowIso,
             ),
@@ -579,6 +706,203 @@ class SupabaseListingsSyncService internal constructor(
             is RawResult.Err -> CloudMutationResult.Failure(res.message, res.isAuthError)
         }
     }
+
+    override suspend fun fetchUserActivity(
+        userUuid: String,
+        accessToken: String,
+    ): CloudUserActivity? = withContext(Dispatchers.IO) {
+        if (!isConfigured() || !isUuid(userUuid) || accessToken.isBlank()) return@withContext null
+        val favRes = requestJson(
+            method = "GET",
+            path = "rest/v1/favorites?select=listing_uuid&user_uuid=eq.$userUuid&archived_at=is.null&limit=200",
+            accessToken = accessToken,
+        )
+        val alertRes = requestJson(
+            method = "GET",
+            path = "rest/v1/barangay_alerts?select=barangay_uuid,is_enabled&user_uuid=eq.$userUuid&archived_at=is.null&limit=150",
+            accessToken = accessToken,
+        )
+        if (favRes !is RawResult.Ok && alertRes !is RawResult.Ok) return@withContext null
+        val favIds = LinkedHashSet<String>()
+        if (favRes is RawResult.Ok) {
+            runCatching { JSONArray(favRes.body) }.getOrNull()?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.optString("listing_uuid")?.takeIf(String::isNotBlank)?.let(favIds::add)
+                }
+            }
+        }
+        val brgyIds = LinkedHashSet<String>()
+        if (alertRes is RawResult.Ok) {
+            runCatching { JSONArray(alertRes.body) }.getOrNull()?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optBoolean("is_enabled", true)) {
+                        obj.optString("barangay_uuid").takeIf(String::isNotBlank)?.let(brgyIds::add)
+                    }
+                }
+            }
+        }
+        CloudUserActivity(favoriteListingIds = favIds, subscribedBarangayIds = brgyIds)
+    }
+
+    override suspend fun setFavorite(
+        userUuid: String,
+        listingId: String,
+        isFavorite: Boolean,
+        accessToken: String,
+    ): CloudMutationResult = withContext(Dispatchers.IO) {
+        if (!isConfigured() || !isUuid(userUuid) || !isUuid(listingId) || accessToken.isBlank()) {
+            return@withContext CloudMutationResult.Failure("Missing cloud session.", true)
+        }
+        val nowIso = Instant.now().toString()
+        val res = if (isFavorite) {
+            val check = requestJson(
+                method = "GET",
+                path = "rest/v1/favorites?select=favorite_uuid&user_uuid=eq.$userUuid&listing_uuid=eq.$listingId&archived_at=is.null&limit=1",
+                accessToken = accessToken,
+            )
+            val alreadyExists = (check as? RawResult.Ok)?.let {
+                runCatching { JSONArray(it.body).length() > 0 }.getOrDefault(false)
+            } ?: false
+            if (alreadyExists) {
+                RawResult.Ok("")
+            } else {
+                requestJson(
+                    method = "POST",
+                    path = "rest/v1/favorites",
+                    accessToken = accessToken,
+                    body = JSONObject()
+                        .put("favorite_uuid", UUID.randomUUID().toString())
+                        .put("user_uuid", userUuid)
+                        .put("listing_uuid", listingId)
+                        .put("updated_at", nowIso)
+                        .toString(),
+                    prefer = "return=minimal",
+                )
+            }
+        } else {
+            requestJson(
+                method = "PATCH",
+                path = "rest/v1/favorites?user_uuid=eq.$userUuid&listing_uuid=eq.$listingId&archived_at=is.null",
+                accessToken = accessToken,
+                body = JSONObject().put("archived_at", nowIso).put("updated_at", nowIso).toString(),
+                prefer = "return=minimal",
+            )
+        }
+        when (res) {
+            is RawResult.Ok -> CloudMutationResult.Success
+            is RawResult.Err -> CloudMutationResult.Failure(res.message, res.isAuthError)
+        }
+    }
+
+    override suspend fun setBarangayAlert(
+        userUuid: String,
+        barangayId: String,
+        isEnabled: Boolean,
+        accessToken: String,
+    ): CloudMutationResult = withContext(Dispatchers.IO) {
+        if (!isConfigured() || !isUuid(userUuid) || !isUuid(barangayId) || accessToken.isBlank()) {
+            return@withContext CloudMutationResult.Failure("Missing cloud session.", true)
+        }
+        val nowIso = Instant.now().toString()
+        val res = if (isEnabled) {
+            val check = requestJson(
+                method = "GET",
+                path = "rest/v1/barangay_alerts?select=barangay_alert_uuid&user_uuid=eq.$userUuid&barangay_uuid=eq.$barangayId&archived_at=is.null&limit=1",
+                accessToken = accessToken,
+            )
+            val alreadyExists = (check as? RawResult.Ok)?.let {
+                runCatching { JSONArray(it.body).length() > 0 }.getOrDefault(false)
+            } ?: false
+            if (alreadyExists) {
+                requestJson(
+                    method = "PATCH",
+                    path = "rest/v1/barangay_alerts?user_uuid=eq.$userUuid&barangay_uuid=eq.$barangayId&archived_at=is.null",
+                    accessToken = accessToken,
+                    body = JSONObject().put("is_enabled", true).put("updated_at", nowIso).toString(),
+                    prefer = "return=minimal",
+                )
+            } else {
+                requestJson(
+                    method = "POST",
+                    path = "rest/v1/barangay_alerts",
+                    accessToken = accessToken,
+                    body = JSONObject()
+                        .put("barangay_alert_uuid", UUID.randomUUID().toString())
+                        .put("user_uuid", userUuid)
+                        .put("barangay_uuid", barangayId)
+                        .put("is_enabled", true)
+                        .put("updated_at", nowIso)
+                        .toString(),
+                    prefer = "return=minimal",
+                )
+            }
+        } else {
+            requestJson(
+                method = "PATCH",
+                path = "rest/v1/barangay_alerts?user_uuid=eq.$userUuid&barangay_uuid=eq.$barangayId&archived_at=is.null",
+                accessToken = accessToken,
+                body = JSONObject()
+                    .put("is_enabled", false)
+                    .put("archived_at", nowIso)
+                    .put("updated_at", nowIso)
+                    .toString(),
+                prefer = "return=minimal",
+            )
+        }
+        when (res) {
+            is RawResult.Ok -> CloudMutationResult.Success
+            is RawResult.Err -> CloudMutationResult.Failure(res.message, res.isAuthError)
+        }
+    }
+
+    override suspend fun submitListingReport(
+        reporterUuid: String,
+        listingId: String,
+        reason: String,
+        description: String,
+        accessToken: String,
+    ): CloudMutationResult = withContext(Dispatchers.IO) {
+        if (!isConfigured() || !isUuid(reporterUuid) || !isUuid(listingId) || accessToken.isBlank()) {
+            return@withContext CloudMutationResult.Failure("Missing cloud session.", true)
+        }
+        val nowIso = Instant.now().toString()
+        val res = requestJson(
+            method = "POST",
+            path = "rest/v1/listing_reports",
+            accessToken = accessToken,
+            body = JSONObject()
+                .put("listing_report_uuid", UUID.randomUUID().toString())
+                .put("listing_uuid", listingId)
+                .put("reporter_uuid", reporterUuid)
+                .put("reason", reason.trim())
+                .put("description", description.trim().ifBlank { null } ?: JSONObject.NULL)
+                .put("updated_at", nowIso)
+                .toString(),
+            prefer = "return=minimal",
+        )
+        when (res) {
+            is RawResult.Ok -> CloudMutationResult.Success
+            is RawResult.Err -> CloudMutationResult.Failure(res.message, res.isAuthError)
+        }
+    }
+
+    override suspend fun deleteAccount(accessToken: String): CloudMutationResult =
+        withContext(Dispatchers.IO) {
+            if (!isConfigured() || accessToken.isBlank()) {
+                return@withContext CloudMutationResult.Failure("Missing cloud session.", true)
+            }
+            val res = requestJson(
+                method = "POST",
+                path = "functions/v1/delete-account",
+                accessToken = accessToken,
+                body = "{}",
+            )
+            when (res) {
+                is RawResult.Ok -> CloudMutationResult.Success
+                is RawResult.Err -> CloudMutationResult.Failure(res.message, res.isAuthError)
+            }
+        }
 
     private fun patchOrInsertChild(
         table: String,
@@ -745,6 +1069,7 @@ class SupabaseListingsSyncService internal constructor(
 
     private companion object {
         const val LISTING_PHOTOS_BUCKET = "listing-photos"
+        const val LISTING_DOCUMENTS_BUCKET = "listing-documents"
         const val TIMEOUT_MS = 15_000
         const val UPLOAD_TIMEOUT_MS = 30_000
 

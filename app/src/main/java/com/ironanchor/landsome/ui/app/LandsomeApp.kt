@@ -66,6 +66,7 @@ import com.ironanchor.landsome.ui.buyer.CompareListingsScreen
 import com.ironanchor.landsome.ui.buyer.ProfileTab
 import com.ironanchor.landsome.ui.components.BuyerBottomBar
 import com.ironanchor.landsome.ui.components.ErrorContent
+import com.ironanchor.landsome.ui.components.FullscreenPhotoViewerDialog
 import com.ironanchor.landsome.ui.components.LandPhotoFrame
 import com.ironanchor.landsome.ui.components.LandsomeHeaderBar
 import com.ironanchor.landsome.ui.components.LoadingContent
@@ -333,7 +334,7 @@ fun LandsomeApp(
                                 stateHolder.requestSignIn("Sign in to access Seller mode, Favorites, and Barangay Alerts.")
                             },
                             onSignOut = stateHolder::signOut,
-                            onDeleteAccount = stateHolder::deleteCurrentAccount,
+                            onDeleteAccount = { scope.launch { stateHolder.deleteCurrentAccountWithCloud() } },
                         )
                     }
                 }
@@ -370,7 +371,7 @@ fun LandsomeApp(
                             onReplayOnboarding = stateHolder::replayOnboarding,
                             onRequestSignIn = { stateHolder.requestSignIn("Sign in to continue.") },
                             onSignOut = stateHolder::signOut,
-                            onDeleteAccount = stateHolder::deleteCurrentAccount,
+                            onDeleteAccount = { scope.launch { stateHolder.deleteCurrentAccountWithCloud() } },
                         )
                     }
                 }
@@ -394,6 +395,7 @@ private fun LandsomeListingDetailScreen(
     var reportReason by remember { mutableStateOf("Misleading details") }
     var reportDesc by remember { mutableStateOf("") }
     var reportError by remember { mutableStateOf<String?>(null) }
+    var fullscreenPhotoIndex by remember(state.selectedListingId) { mutableStateOf<Int?>(null) }
 
     Column(
         modifier = modifier
@@ -455,7 +457,17 @@ private fun LandsomeListingDetailScreen(
                     transactionLabel = listing.transactionLabel(),
                     photoCount = detail.photos.size.coerceAtLeast(listing.photoCount),
                     localPhotoPaths = listing.localPhotoPaths,
+                    onPhotoClick = { index -> fullscreenPhotoIndex = index },
                 )
+
+                fullscreenPhotoIndex?.let { startIndex ->
+                    FullscreenPhotoViewerDialog(
+                        title = listing.title,
+                        photoPaths = listing.localPhotoPaths,
+                        initialIndex = startIndex,
+                        onDismiss = { fullscreenPhotoIndex = null },
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

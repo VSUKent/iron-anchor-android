@@ -24,6 +24,7 @@ import com.ironanchor.landsome.data.ListingDetails
 import com.ironanchor.landsome.data.ListingFilters
 import com.ironanchor.landsome.data.ListingReportRecord
 import com.ironanchor.landsome.data.ListingsRepository
+import com.ironanchor.landsome.data.LocalDocumentManager
 import com.ironanchor.landsome.data.LocalPhotoManager
 import com.ironanchor.landsome.data.NoOpCloudListingsGateway
 import com.ironanchor.landsome.data.PasswordResetOutcome
@@ -35,6 +36,11 @@ import com.ironanchor.landsome.data.WorkspaceNotification
 import com.ironanchor.landsome.data.WorkspaceRepository
 import com.ironanchor.landsome.data.WorkspaceSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
@@ -146,8 +152,14 @@ class LandsomeAppStateHolder(
 ) : ViewModel() {
 
     private var accountsMap: MutableMap<String, AccountWorkspaceData> = mutableMapOf()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var noticeSeq: Long = 0L
     private var hasLoadedCatalog = false
+
+    override fun onCleared() {
+        backgroundScope.cancel()
+        super.onCleared()
+    }
 
     var state by mutableStateOf(initialStateFromStore())
         private set
@@ -455,16 +467,34 @@ class LandsomeAppStateHolder(
                 fallbackDisplayName = signedIn.displayName,
                 accessToken = token,
             )
-        }.getOrNull() ?: return
+        }.getOrNull()
 
-        val cloudIds = cloudListings.mapTo(mutableSetOf()) { it.id }
-        val localOnlyDrafts = state.sellerListings.filter {
-            it.id !in cloudIds && it.status == "draft"
+        if (cloudListings != null) {
+            val cloudIds = cloudListings.mapTo(mutableSetOf()) { it.id }
+            val localOnlyDrafts = state.sellerListings.filter {
+                it.id !in cloudIds && it.status == "draft"
+            }
+            val merged = (cloudListings + localOnlyDrafts).sortedByDescending { it.updatedAt }
+            state = state.copy(sellerListings = merged)
         }
-        val merged = (cloudListings + localOnlyDrafts).sortedByDescending { it.updatedAt }
-        state = state.copy(sellerListings = merged)
-        persistWorkspace()
-        state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
+
+        val cloudActivity = runCatching {
+            cloudListingsGateway.fetchUserActivity(
+                userUuid = signedIn.userUuid,
+                accessToken = token,
+            )
+        }.getOrNull()
+        if (cloudActivity != null) {
+            state = state.copy(
+                favoriteListingIds = state.favoriteListingIds + cloudActivity.favoriteListingIds,
+                subscribedBarangayIds = state.subscribedBarangayIds + cloudActivity.subscribedBarangayIds,
+            )
+        }
+
+        if (cloudListings != null || cloudActivity != null) {
+            persistWorkspace()
+            state = state.copy(allLocalActiveListings = collectAllActiveLocalListings())
+        }
     }
 
     private fun completeSignIn(signedIn: UserSession.SignedIn, banner: String) {
@@ -612,13 +642,40 @@ class LandsomeAppStateHolder(
     }
 
     /**
+     * Calls the server-side `delete-account` Edge Function (removing cloud listings,
+     * storage photos/documents, favorites, alerts, profile, and Supabase Auth user)
+     * and then permanently deletes all local account data on this device.
+     */
+    suspend fun deleteCurrentAccountWithCloud(): String? {
+        if (state.session is UserSession.SignedIn && cloudListingsGateway !is NoOpCloudListingsGateway) {
+            val token = ensureFreshAccessToken()
+            if (!token.isNullOrBlank()) {
+                var res = cloudListingsGateway.deleteAccount(token)
+                if (res is CloudMutationResult.Failure && res.isAuthError) {
+                    val refreshed = ensureFreshAccessToken(forceRefresh = true)
+                    if (!refreshed.isNullOrBlank()) {
+                        res = cloudListingsGateway.deleteAccount(refreshed)
+                    }
+                }
+                if (res is CloudMutationResult.Failure) {
+                    state = state.copy(snackbarNotice = nextNotice("Could not delete cloud account: ${res.message}"))
+                    return res.message
+                }
+            }
+        }
+        deleteCurrentAccount()
+        return null
+    }
+
+    /**
      * Permanently deletes the signed-in account's local profile, contact details,
-     * drafts/listings, uploaded local photos, favorites, alerts, reports, and updates.
+     * drafts/listings, uploaded local photos, private documents, favorites, alerts, reports, and updates.
      */
     fun deleteCurrentAccount() {
         val uid = state.currentUserUuid ?: return
         state.sellerListings.forEach { draft ->
             draft.localPhotoPaths.forEach(LocalPhotoManager::deletePhotoFile)
+            LocalDocumentManager.deleteDocumentFile(draft.localDocumentPath)
         }
         accountsMap.remove(uid)
         state = state.copy(
@@ -1026,6 +1083,13 @@ class LandsomeAppStateHolder(
             snackbarNotice = nextNotice(if (wasSaved) "Removed from saved listings." else "Saved to Favorites."),
         )
         persistWorkspace()
+        val signedInUid = (state.session as? UserSession.SignedIn)?.userUuid
+        if (signedInUid != null && cloudListingsGateway !is NoOpCloudListingsGateway) {
+            backgroundScope.launch {
+                val token = ensureFreshAccessToken() ?: return@launch
+                cloudListingsGateway.setFavorite(signedInUid, listingId, !wasSaved, token)
+            }
+        }
     }
 
     fun toggleCompareSelection(listingId: String) {
@@ -1111,6 +1175,14 @@ class LandsomeAppStateHolder(
             ),
         )
         persistWorkspace()
+        val signedInUid = (state.session as? UserSession.SignedIn)?.userUuid
+        val serverBrgyId = resolveServerBarangayId(barangayId)
+        if (signedInUid != null && serverBrgyId != null && cloudListingsGateway !is NoOpCloudListingsGateway) {
+            backgroundScope.launch {
+                val token = ensureFreshAccessToken() ?: return@launch
+                cloudListingsGateway.setBarangayAlert(signedInUid, serverBrgyId, enabled, token)
+            }
+        }
     }
 
     // ---- Seller Listing CRUD ----
@@ -1143,13 +1215,20 @@ class LandsomeAppStateHolder(
             facebookOrMessenger = draft.contact.facebookOrMessenger.trim(),
         )
         val resolvedBarangayId = resolveServerBarangayId(draft.barangayId)
+        val hasAttachedDoc = !draft.localDocumentPath.isNullOrBlank() || !draft.cloudDocumentPath.isNullOrBlank()
+        val nextVerification = when {
+            !draft.localDocumentPath.isNullOrBlank() -> "pending"
+            draft.verificationStatus.equals("verified", ignoreCase = true) -> "verified"
+            hasAttachedDoc || draft.documentStatus != "Not submitted" -> "pending"
+            else -> "unverified"
+        }
         val normalized = draft.copy(
             ownerUuid = signedIn.userUuid,
             ownerDisplayName = signedIn.displayName,
             barangayId = resolvedBarangayId,
             contact = cleanedContact,
             status = if (publish) "active" else "draft",
-            verificationStatus = if (draft.documentStatus != "Not submitted") "pending" else "unverified",
+            verificationStatus = nextVerification,
             updatedAt = Instant.now().toString(),
         )
         if (publish && !normalized.canPublish()) {
@@ -1316,6 +1395,7 @@ class LandsomeAppStateHolder(
                 LocalPhotoManager.deletePhotoFile(path)
             }
         }
+        LocalDocumentManager.deleteDocumentFile(target?.localDocumentPath)
         state = state.copy(
             sellerListings = state.sellerListings.filterNot { it.id == listingId },
             remoteListings = state.remoteListings.filterNot { it.id == listingId },
@@ -1355,6 +1435,19 @@ class LandsomeAppStateHolder(
             snackbarNotice = nextNotice("Listing reported for moderator review."),
         )
         persistWorkspace()
+        val signedInUid = (state.session as? UserSession.SignedIn)?.userUuid
+        if (signedInUid != null && cloudListingsGateway !is NoOpCloudListingsGateway) {
+            backgroundScope.launch {
+                val token = ensureFreshAccessToken() ?: return@launch
+                cloudListingsGateway.submitListingReport(
+                    reporterUuid = signedInUid,
+                    listingId = listing.id,
+                    reason = record.reason,
+                    description = record.description,
+                    accessToken = token,
+                )
+            }
+        }
         return null
     }
 
