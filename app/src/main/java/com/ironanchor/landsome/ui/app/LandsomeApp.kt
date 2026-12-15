@@ -11,6 +11,13 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -18,14 +25,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,8 +66,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -181,13 +194,17 @@ fun LandsomeApp(
         state.isEditorOpen ||
         state.isComparing ||
         state.isBuyerUpdatesOpen
+    val canBackFromPromptedLogin = state.rootScreen == RootScreen.Login && state.signInPromptReason != null
+    val canBackFromReplayedOnboarding = state.rootScreen == RootScreen.Onboarding && state.hasCompletedOnboarding
 
-    BackHandler(enabled = hasOverlay) {
+    BackHandler(enabled = hasOverlay || canBackFromPromptedLogin || canBackFromReplayedOnboarding) {
         when {
             state.isEditorOpen -> stateHolder.closeListingEditor()
             state.isComparing -> stateHolder.closeComparison()
             state.selectedListingId != null -> stateHolder.closeDetails()
             state.isBuyerUpdatesOpen -> stateHolder.closeBuyerUpdates()
+            canBackFromPromptedLogin -> stateHolder.cancelSignInPrompt()
+            canBackFromReplayedOnboarding -> stateHolder.completeOnboarding()
         }
     }
 
@@ -241,6 +258,7 @@ fun LandsomeApp(
             SnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier
+                    .then(if (!showShellChrome) Modifier.imePadding() else Modifier)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
                     .testTag("floating-snackbar-host"),
             ) { data ->
@@ -258,177 +276,228 @@ fun LandsomeApp(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(contentPadding),
+                .padding(contentPadding)
+                .consumeWindowInsets(contentPadding)
+                .imePadding(),
         ) {
-            when {
-                state.rootScreen == RootScreen.Onboarding -> {
-                    OnboardingScreen(
-                        onFinished = stateHolder::completeOnboarding,
-                    )
-                }
+            val activeDestinationKey = when {
+                state.rootScreen == RootScreen.Onboarding -> "onboarding"
+                state.rootScreen == RootScreen.Login -> "login"
+                state.rootScreen == RootScreen.ModeChooser -> "mode-chooser"
+                state.isEditorOpen -> "editor"
+                state.isComparing -> "compare"
+                state.selectedListingId != null -> "detail"
+                state.isBuyerUpdatesOpen -> "buyer-updates"
+                state.rootScreen == RootScreen.BuyerShell -> "buyer-shell"
+                else -> "seller-shell"
+            }
 
-                state.rootScreen == RootScreen.Login -> {
-                    LoginScreen(
-                        promptReason = state.signInPromptReason,
-                        isDarkTheme = isDarkTheme,
-                        onToggleTheme = { stateHolder.toggleLightDark(isDarkTheme) },
-                        onEmailSignIn = stateHolder::signInWithEmail,
-                        onEmailSignUp = stateHolder::signUpWithEmail,
-                        onSendPasswordReset = stateHolder::sendPasswordResetEmail,
-                        onGoogleSignInSuccess = stateHolder::signInWithGoogleOutcome,
-                        onContinueAsGuest = stateHolder::continueAsGuest,
-                        googleSignInInvoker = GoogleSignInTestHook.invokerOverride,
-                    )
-                }
-
-                state.rootScreen == RootScreen.ModeChooser -> {
-                    ModeChooserScreen(
-                        displayName = state.currentDisplayName,
-                        onSelectMode = stateHolder::chooseMode,
-                        onSignOut = stateHolder::signOut,
-                    )
-                }
-
-                state.isEditorOpen -> {
-                    val signedIn = state.session as? UserSession.SignedIn
-                    val editing = state.sellerListings.firstOrNull { it.id == state.editingSellerListingId }
-                    ListingEditorScreen(
-                        initialDraft = editing,
-                        defaultContact = state.defaultSellerContact,
-                        ownerUuid = signedIn?.userUuid.orEmpty(),
-                        ownerDisplayName = state.currentDisplayName,
-                        barangays = state.barangays,
-                        landTypes = state.landTypes,
-                        isSaving = state.isSavingListing,
-                        onCancel = stateHolder::closeListingEditor,
-                        onSave = stateHolder::saveSellerListing,
-                    )
-                }
-
-                state.isComparing -> {
-                    CompareListingsScreen(
-                        listings = state.comparedListings,
-                        barangays = state.barangays.associate { it.id to it.name },
-                        landTypes = state.landTypes.associate { it.id to it.name },
-                        onBack = stateHolder::closeComparison,
-                        onOpenListing = { id ->
-                            stateHolder.closeComparison()
-                            scope.launch { stateHolder.openDetails(id) }
-                        },
-                    )
-                }
-
-                state.selectedListingId != null -> {
-                    val selectedId = state.selectedListingId
-                    LandsomeListingDetailScreen(
-                        state = state,
-                        onBack = stateHolder::closeDetails,
-                        onRetry = { scope.launch { stateHolder.openDetails(selectedId) } },
-                        onToggleSave = { stateHolder.toggleFavorite(selectedId) },
-                        onRequestSignIn = {
-                            stateHolder.requestSignIn("Sign in to view full property details and seller contact information.")
-                        },
-                        onSubmitReport = { listing, reason, desc -> stateHolder.submitListingReport(listing, reason, desc) },
-                    )
-                }
-
-                state.isBuyerUpdatesOpen -> {
-                    UpdatesScreen(
-                        state = state,
-                        showBackButton = true,
-                        onBack = stateHolder::closeBuyerUpdates,
-                        onRefreshLiveAlerts = { scope.launch { stateHolder.refreshUpdatesFromLiveFeed() } },
-                        onOpenNotification = { id -> scope.launch { stateHolder.openNotification(id) } },
-                        onMarkAllRead = stateHolder::markAllNotificationsRead,
-                        onDismissNotification = stateHolder::dismissNotification,
-                        onClearRead = stateHolder::clearReadNotifications,
-                    )
-                }
-
-                state.rootScreen == RootScreen.BuyerShell -> {
-                    when (state.buyerTab) {
-                        BuyerTab.HOME -> BuyerHomeTab(
-                            state = state,
-                            onRetry = { scope.launch { stateHolder.loadCatalogAndListings(forceRefresh = true) } },
-                            onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
-                            onToggleSave = stateHolder::toggleFavorite,
-                            onLoadMore = { scope.launch { stateHolder.loadMore() } },
-                            onOpenSearch = { stateHolder.selectBuyerTab(BuyerTab.SEARCH) },
-                        )
-
-                        BuyerTab.SAVED -> BuyerSavedTab(
-                            state = state,
-                            onRequestSignIn = {
-                                stateHolder.requestSignIn("Sign in to save favorite parcels and compare them side by side.")
-                            },
-                            onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
-                            onToggleSave = stateHolder::toggleFavorite,
-                            onToggleCompareSelection = stateHolder::toggleCompareSelection,
-                            onOpenComparison = { scope.launch { stateHolder.openComparison() } },
-                        )
-
-                        BuyerTab.SEARCH -> BuyerSearchTab(
-                            state = state,
-                            onUpdateSearchText = stateHolder::updateSearchText,
-                            onApplyFilters = { filters -> scope.launch { stateHolder.applyFilters(filters) } },
-                            onSetViewMode = stateHolder::setSearchViewMode,
-                            onRetry = { scope.launch { stateHolder.loadCatalogAndListings(forceRefresh = true) } },
-                            onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
-                            onToggleSave = stateHolder::toggleFavorite,
-                            onLoadMore = { scope.launch { stateHolder.loadMore() } },
-                        )
-
-                        BuyerTab.PROFILE -> ProfileTab(
-                            state = state,
-                            isSellerWorkspace = false,
-                            onSelectTheme = stateHolder::setThemePreference,
-                            onSwitchMode = stateHolder::switchMode,
-                            onSaveDefaultContact = stateHolder::updateDefaultSellerContact,
-                            onToggleBarangayAlert = stateHolder::toggleBarangayAlert,
-                            onReplayOnboarding = stateHolder::replayOnboarding,
-                            onRequestSignIn = {
-                                stateHolder.requestSignIn("Sign in to access Seller mode, Favorites, and Barangay Alerts.")
-                            },
-                            onSignOut = stateHolder::signOut,
-                            onDeleteAccount = { scope.launch { stateHolder.deleteCurrentAccountWithCloud() } },
+            AnimatedContent(
+                targetState = activeDestinationKey,
+                transitionSpec = {
+                    val isOpeningOverlay = targetState in setOf("detail", "editor", "compare", "buyer-updates")
+                    val isClosingOverlay = initialState in setOf("detail", "editor", "compare", "buyer-updates") &&
+                        targetState in setOf("buyer-shell", "seller-shell")
+                    when {
+                        isOpeningOverlay -> {
+                            (fadeIn(tween(220)) + slideInHorizontally(tween(240)) { it / 12 })
+                                .togetherWith(fadeOut(tween(180)))
+                        }
+                        isClosingOverlay -> {
+                            fadeIn(tween(200))
+                                .togetherWith(fadeOut(tween(180)) + slideOutHorizontally(tween(200)) { it / 12 })
+                        }
+                        else -> {
+                            fadeIn(tween(210)).togetherWith(fadeOut(tween(160)))
+                        }
+                    }
+                },
+                label = "landsome-root-transition",
+            ) { destinationKey ->
+                when (destinationKey) {
+                    "onboarding" -> {
+                        OnboardingScreen(
+                            onFinished = stateHolder::completeOnboarding,
                         )
                     }
-                }
 
-                state.rootScreen == RootScreen.SellerShell -> {
-                    when (state.sellerTab) {
-                        SellerTab.MY_POSTS -> SellerMyPostsTab(
-                            state = state,
-                            onCreateNew = stateHolder::openNewListingEditor,
-                            onEditListing = stateHolder::openEditListingEditor,
-                            onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
-                            onToggleStatus = stateHolder::toggleSellerListingStatus,
-                            onDeleteListing = stateHolder::deleteSellerListing,
+                    "login" -> {
+                        LoginScreen(
+                            promptReason = state.signInPromptReason,
+                            isDarkTheme = isDarkTheme,
+                            onToggleTheme = { stateHolder.toggleLightDark(isDarkTheme) },
+                            onEmailSignIn = stateHolder::signInWithEmail,
+                            onEmailSignUp = stateHolder::signUpWithEmail,
+                            onSendPasswordReset = stateHolder::sendPasswordResetEmail,
+                            onGoogleSignInSuccess = stateHolder::signInWithGoogleOutcome,
+                            onContinueAsGuest = stateHolder::continueAsGuest,
+                            googleSignInInvoker = GoogleSignInTestHook.invokerOverride,
                         )
+                    }
 
-                        SellerTab.NOTIFICATIONS -> UpdatesScreen(
+                    "mode-chooser" -> {
+                        ModeChooserScreen(
+                            displayName = state.currentDisplayName,
+                            onSelectMode = stateHolder::chooseMode,
+                            onSignOut = stateHolder::signOut,
+                        )
+                    }
+
+                    "editor" -> {
+                        val signedIn = state.session as? UserSession.SignedIn
+                        val editing = state.sellerListings.firstOrNull { it.id == state.editingSellerListingId }
+                        ListingEditorScreen(
+                            initialDraft = editing,
+                            defaultContact = state.defaultSellerContact,
+                            ownerUuid = signedIn?.userUuid.orEmpty(),
+                            ownerDisplayName = state.currentDisplayName,
+                            barangays = state.barangays,
+                            landTypes = state.landTypes,
+                            isSaving = state.isSavingListing,
+                            onCancel = stateHolder::closeListingEditor,
+                            onSave = stateHolder::saveSellerListing,
+                        )
+                    }
+
+                    "compare" -> {
+                        CompareListingsScreen(
+                            listings = state.comparedListings,
+                            barangays = state.barangays.associate { it.id to it.name },
+                            landTypes = state.landTypes.associate { it.id to it.name },
+                            onBack = stateHolder::closeComparison,
+                            onOpenListing = { id ->
+                                stateHolder.closeComparison()
+                                scope.launch { stateHolder.openDetails(id) }
+                            },
+                        )
+                    }
+
+                    "detail" -> {
+                        val selectedId = state.selectedListingId
+                        if (selectedId != null) {
+                            LandsomeListingDetailScreen(
+                                state = state,
+                                onBack = stateHolder::closeDetails,
+                                onRetry = { scope.launch { stateHolder.openDetails(selectedId) } },
+                                onToggleSave = { stateHolder.toggleFavorite(selectedId) },
+                                onRequestSignIn = {
+                                    stateHolder.requestSignIn("Sign in to view full property details and seller contact information.")
+                                },
+                                onSubmitReport = { listing, reason, desc -> stateHolder.submitListingReport(listing, reason, desc) },
+                            )
+                        }
+                    }
+
+                    "buyer-updates" -> {
+                        UpdatesScreen(
                             state = state,
-                            showBackButton = false,
-                            onBack = {},
+                            showBackButton = true,
+                            onBack = stateHolder::closeBuyerUpdates,
                             onRefreshLiveAlerts = { scope.launch { stateHolder.refreshUpdatesFromLiveFeed() } },
                             onOpenNotification = { id -> scope.launch { stateHolder.openNotification(id) } },
                             onMarkAllRead = stateHolder::markAllNotificationsRead,
                             onDismissNotification = stateHolder::dismissNotification,
                             onClearRead = stateHolder::clearReadNotifications,
                         )
+                    }
 
-                        SellerTab.PROFILE -> ProfileTab(
-                            state = state,
-                            isSellerWorkspace = true,
-                            onSelectTheme = stateHolder::setThemePreference,
-                            onSwitchMode = stateHolder::switchMode,
-                            onSaveDefaultContact = stateHolder::updateDefaultSellerContact,
-                            onToggleBarangayAlert = stateHolder::toggleBarangayAlert,
-                            onReplayOnboarding = stateHolder::replayOnboarding,
-                            onRequestSignIn = { stateHolder.requestSignIn("Sign in to continue.") },
-                            onSignOut = stateHolder::signOut,
-                            onDeleteAccount = { scope.launch { stateHolder.deleteCurrentAccountWithCloud() } },
-                        )
+                    "buyer-shell" -> {
+                        AnimatedContent(
+                            targetState = state.buyerTab,
+                            transitionSpec = { fadeIn(tween(190)).togetherWith(fadeOut(tween(140))) },
+                            label = "buyer-tab-transition",
+                        ) { tab ->
+                            when (tab) {
+                                BuyerTab.HOME -> BuyerHomeTab(
+                                    state = state,
+                                    onRetry = { scope.launch { stateHolder.loadCatalogAndListings(forceRefresh = true) } },
+                                    onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
+                                    onToggleSave = stateHolder::toggleFavorite,
+                                    onLoadMore = { scope.launch { stateHolder.loadMore() } },
+                                    onOpenSearch = { stateHolder.selectBuyerTab(BuyerTab.SEARCH) },
+                                )
+
+                                BuyerTab.SAVED -> BuyerSavedTab(
+                                    state = state,
+                                    onRequestSignIn = {
+                                        stateHolder.requestSignIn("Sign in to save favorite parcels and compare them side by side.")
+                                    },
+                                    onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
+                                    onToggleSave = stateHolder::toggleFavorite,
+                                    onToggleCompareSelection = stateHolder::toggleCompareSelection,
+                                    onOpenComparison = { scope.launch { stateHolder.openComparison() } },
+                                )
+
+                                BuyerTab.SEARCH -> BuyerSearchTab(
+                                    state = state,
+                                    onUpdateSearchText = stateHolder::updateSearchText,
+                                    onApplyFilters = { filters -> scope.launch { stateHolder.applyFilters(filters) } },
+                                    onSetViewMode = stateHolder::setSearchViewMode,
+                                    onRetry = { scope.launch { stateHolder.loadCatalogAndListings(forceRefresh = true) } },
+                                    onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
+                                    onToggleSave = stateHolder::toggleFavorite,
+                                    onLoadMore = { scope.launch { stateHolder.loadMore() } },
+                                )
+
+                                BuyerTab.PROFILE -> ProfileTab(
+                                    state = state,
+                                    isSellerWorkspace = false,
+                                    onSelectTheme = stateHolder::setThemePreference,
+                                    onSwitchMode = stateHolder::switchMode,
+                                    onSaveDefaultContact = stateHolder::updateDefaultSellerContact,
+                                    onToggleBarangayAlert = stateHolder::toggleBarangayAlert,
+                                    onReplayOnboarding = stateHolder::replayOnboarding,
+                                    onRequestSignIn = {
+                                        stateHolder.requestSignIn("Sign in to access Seller mode, Favorites, and Barangay Alerts.")
+                                    },
+                                    onSignOut = stateHolder::signOut,
+                                    onDeleteAccount = stateHolder::deleteCurrentAccountWithCloud,
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        AnimatedContent(
+                            targetState = state.sellerTab,
+                            transitionSpec = { fadeIn(tween(190)).togetherWith(fadeOut(tween(140))) },
+                            label = "seller-tab-transition",
+                        ) { tab ->
+                            when (tab) {
+                                SellerTab.MY_POSTS -> SellerMyPostsTab(
+                                    state = state,
+                                    onCreateNew = stateHolder::openNewListingEditor,
+                                    onEditListing = stateHolder::openEditListingEditor,
+                                    onOpenListing = { id -> scope.launch { stateHolder.openDetails(id) } },
+                                    onToggleStatus = stateHolder::toggleSellerListingStatus,
+                                    onDeleteListing = stateHolder::deleteSellerListing,
+                                )
+
+                                SellerTab.NOTIFICATIONS -> UpdatesScreen(
+                                    state = state,
+                                    showBackButton = false,
+                                    onBack = {},
+                                    onRefreshLiveAlerts = { scope.launch { stateHolder.refreshUpdatesFromLiveFeed() } },
+                                    onOpenNotification = { id -> scope.launch { stateHolder.openNotification(id) } },
+                                    onMarkAllRead = stateHolder::markAllNotificationsRead,
+                                    onDismissNotification = stateHolder::dismissNotification,
+                                    onClearRead = stateHolder::clearReadNotifications,
+                                )
+
+                                SellerTab.PROFILE -> ProfileTab(
+                                    state = state,
+                                    isSellerWorkspace = true,
+                                    onSelectTheme = stateHolder::setThemePreference,
+                                    onSwitchMode = stateHolder::switchMode,
+                                    onSaveDefaultContact = stateHolder::updateDefaultSellerContact,
+                                    onToggleBarangayAlert = stateHolder::toggleBarangayAlert,
+                                    onReplayOnboarding = stateHolder::replayOnboarding,
+                                    onRequestSignIn = { stateHolder.requestSignIn("Sign in to continue.") },
+                                    onSignOut = stateHolder::signOut,
+                                    onDeleteAccount = stateHolder::deleteCurrentAccountWithCloud,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -538,11 +607,11 @@ private fun LandsomeListingDetailScreen(
                     VerificationBadge(status = listing.verificationStatus)
                 }
 
-                Text(listing.title, style = MaterialTheme.typography.headlineMedium)
+                Text(listing.title, style = MaterialTheme.typography.headlineMedium, color = MaterialTheme.colorScheme.onBackground)
                 Text(
-                    text = "${listing.transactionLabel()} · ${listing.priceLabel()}",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = "${listing.priceLabel()} · ${listing.transactionLabel()}",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
                     text = listOfNotNull(
@@ -819,6 +888,7 @@ private fun LandsomeListingDetailScreen(
                 }
 
                 if (showReportDialog) {
+                    val dialogFocusManager = LocalFocusManager.current
                     val reasons = listOf(
                         "Misleading details",
                         "Suspected fraud",
@@ -830,7 +900,10 @@ private fun LandsomeListingDetailScreen(
                         containerColor = MaterialTheme.colorScheme.surface,
                         title = { Text("Report Listing") },
                         text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Column(
+                                modifier = Modifier.verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
                                 Text(
                                     text = "Flag suspicious or misleading Baybay City listings for moderator review.",
                                     style = MaterialTheme.typography.bodySmall,
@@ -849,6 +922,10 @@ private fun LandsomeListingDetailScreen(
                                     onValueChange = { reportDesc = it; reportError = null },
                                     label = { Text("Additional notes (optional)") },
                                     minLines = 2,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { dialogFocusManager.clearFocus() },
+                                    ),
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 if (reportError != null) {

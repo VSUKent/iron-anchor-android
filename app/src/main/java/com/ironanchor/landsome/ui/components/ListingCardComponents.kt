@@ -1,5 +1,14 @@
 package com.ironanchor.landsome.ui.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -28,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -66,20 +75,46 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.ironanchor.landsome.R
 import com.ironanchor.landsome.data.Listing
-import com.ironanchor.landsome.ui.theme.LandsomeBrand
+import com.ironanchor.landsome.ui.theme.LandsomeAmber
+import com.ironanchor.landsome.ui.theme.LandsomeBrandWash
+import com.ironanchor.landsome.ui.theme.LandsomeDarkBrandWash
 import com.ironanchor.landsome.ui.theme.LandsomeHeart
+import com.ironanchor.landsome.ui.theme.LandsomeInk
 import java.io.File
+import java.text.NumberFormat
+import java.util.Locale
+
+private fun formatCleanNumber(raw: String): String {
+    val parsed = raw.trim().replace(",", "").toDoubleOrNull() ?: return raw
+    val formatter = NumberFormat.getNumberInstance(Locale.US).apply {
+        maximumFractionDigits = if (parsed % 1.0 == 0.0) 0 else 2
+        minimumFractionDigits = 0
+    }
+    return formatter.format(parsed)
+}
 
 fun Listing.priceLabel(): String {
-    val formattedPrice = price ?: "Price not provided"
-    val period = pricePeriod?.takeUnless { it == "once" }?.let { " / $it" }.orEmpty()
+    val rawPrice = price?.takeIf(String::isNotBlank) ?: return "Price not provided"
+    val formattedPrice = formatCleanNumber(rawPrice)
+    val period = when (pricePeriod?.lowercase()) {
+        null, "", "once" -> ""
+        "month", "monthly" -> " / mo"
+        "year", "yearly", "annual" -> " / yr"
+        else -> " / $pricePeriod"
+    }
     return "₱$formattedPrice$period"
 }
 
 fun Listing.areaLabel(): String {
-    val area = areaValue ?: return "Area not provided"
-    val unit = areaUnit?.replace('_', ' ') ?: "unit not provided"
-    return "$area $unit"
+    val rawArea = areaValue?.takeIf(String::isNotBlank) ?: return "Area not provided"
+    val formattedArea = formatCleanNumber(rawArea)
+    val unit = when (areaUnit?.lowercase()?.replace('_', ' ')?.trim()) {
+        null, "" -> "unit not provided"
+        "square meter", "square meters", "sqm" -> "sq m"
+        "hectare", "hectares", "ha" -> "ha"
+        else -> areaUnit.replace('_', ' ')
+    }
+    return "$formattedArea $unit"
 }
 
 fun Listing.transactionLabel(): String = when (transactionType.lowercase()) {
@@ -106,6 +141,8 @@ fun VerificationBadge(
     val isVerified = normalized == "verified"
     val isPending = normalized == "pending"
     val isRejected = normalized == "rejected"
+    val isDarkSurface = MaterialTheme.colorScheme.background.red < 0.2f
+
     val fg = when {
         isVerified -> MaterialTheme.colorScheme.primary
         isPending -> MaterialTheme.colorScheme.secondary
@@ -113,11 +150,15 @@ fun VerificationBadge(
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val containerBg = when {
+        isVerified -> if (isDarkSurface) LandsomeDarkBrandWash else LandsomeBrandWash
+        isPending -> MaterialTheme.colorScheme.secondaryContainer
         isRejected -> MaterialTheme.colorScheme.errorContainer
         else -> MaterialTheme.colorScheme.primaryContainer
     }
     val borderColor = when {
-        isRejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+        isVerified -> MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+        isPending -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.32f)
+        isRejected -> MaterialTheme.colorScheme.error.copy(alpha = 0.4f)
         else -> MaterialTheme.colorScheme.outline
     }
     val label = when {
@@ -134,15 +175,22 @@ fun VerificationBadge(
         modifier = modifier,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             if (isVerified) {
                 Image(
                     painter = painterResource(id = R.drawable.ic_verified_badge),
                     contentDescription = null,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(14.dp),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(fg),
                 )
             }
             Text(
@@ -162,15 +210,18 @@ fun LandPhotoFrame(
     photoCount: Int,
     localPhotoPaths: List<String> = emptyList(),
     onPhotoClick: ((Int) -> Unit)? = null,
+    shape: Shape = RoundedCornerShape(16.dp),
     modifier: Modifier = Modifier,
 ) {
     val photoModels: List<Any> = resolvePhotoModels(localPhotoPaths)
+    val isRent = transactionLabel.equals("For Rent", ignoreCase = true)
+    val badgeBg = if (isRent) LandsomeAmber else LandsomeInk
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(196.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(206.dp)
+            .clip(shape)
             .background(
                 Brush.linearGradient(
                     colors = listOf(
@@ -204,6 +255,19 @@ fun LandPhotoFrame(
                 )
             }
 
+            // Subtle top scrim for legible overlay badges over bright skies
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .align(Alignment.TopCenter)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 0.34f), Color.Transparent),
+                        ),
+                    ),
+            )
+
             if (photoModels.size > 1) {
                 Row(
                     modifier = Modifier
@@ -215,7 +279,8 @@ fun LandPhotoFrame(
                         val active = pagerState.currentPage == index
                         Box(
                             modifier = Modifier
-                                .size(if (active) 8.dp else 6.dp)
+                                .height(6.dp)
+                                .width(if (active) 16.dp else 6.dp)
                                 .clip(CircleShape)
                                 .background(
                                     if (active) Color.White else Color.White.copy(alpha = 0.55f),
@@ -258,16 +323,25 @@ fun LandPhotoFrame(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    painter = painterResource(id = R.drawable.ic_photo),
-                    contentDescription = null,
-                    tint = LandsomeBrand.copy(alpha = 0.65f),
-                    modifier = Modifier.size(36.dp),
-                )
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    shape = CircleShape,
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            painter = painterResource(id = R.drawable.ic_photo),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
@@ -292,31 +366,32 @@ fun LandPhotoFrame(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
-                color = LandsomeBrand,
+                color = badgeBg,
                 shape = RoundedCornerShape(999.dp),
             ) {
                 Text(
                     text = transactionLabel,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelSmall,
                     color = Color.White,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
             val displayCount = photoModels.size.takeIf { it > 0 } ?: photoCount
             Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
                 shape = RoundedCornerShape(999.dp),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_photo),
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp),
                     )
                     Text(
                         text = if (displayCount > 0) "$displayCount photo(s)" else "Land photo",
@@ -346,7 +421,7 @@ fun FullscreenPhotoViewerDialog(
 ) {
     val photoModels = remember(photoPaths) { resolvePhotoModels(photoPaths) }
     if (photoModels.isEmpty()) {
-        onDismiss()
+        LaunchedEffect(Unit) { onDismiss() }
         return
     }
     val safeInitial = initialIndex.coerceIn(0, photoModels.lastIndex)
@@ -440,7 +515,6 @@ fun FullscreenPhotoViewerDialog(
                 }
             }
 
-            // Top bar with safe-area padding, title, counter, and Close button
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -498,7 +572,6 @@ fun FullscreenPhotoViewerDialog(
                 }
             }
 
-            // Subtle bottom hint bar
             Surface(
                 color = Color.Black.copy(alpha = 0.58f),
                 shape = RoundedCornerShape(999.dp),
@@ -534,11 +607,20 @@ fun SocialListingCard(
 ) {
     val poster = listing.posterName()
     val avatarInitial = poster.firstOrNull()?.uppercaseChar()?.toString() ?: "L"
+    val heartScale by animateFloatAsState(
+        targetValue = if (isSaved) 1.18f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "heart-bounce-${listing.id}",
+    )
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(20.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -555,130 +637,156 @@ fun SocialListingCard(
                 ).joinToString(". ")
             },
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = avatarInitial,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = poster,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = buildString {
-                                append(barangayName ?: "Baybay City")
-                                if (landTypeName != null) {
-                                    append(" · ")
-                                    append(landTypeName)
-                                }
-                                if (listing.isLocalListing) {
-                                    append(" · Local post")
-                                }
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                VerificationBadge(status = listing.verificationStatus)
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            Text(
-                text = listing.title,
-                style = MaterialTheme.typography.titleLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = listing.priceLabel(),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "· ${listing.areaLabel()}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-
+        Column {
+            // Photo-first edge-to-edge header
             LandPhotoFrame(
                 title = listing.title,
                 barangayName = barangayName,
                 transactionLabel = listing.transactionLabel(),
                 photoCount = listing.photoCount,
                 localPhotoPaths = listing.localPhotoPaths,
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
             )
 
-            Spacer(Modifier.height(8.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            // Crisp content block (neutral charcoal price, restrained semantic accents)
+            Column(
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onToggleSave,
-                        modifier = Modifier.testTag("save-listing-${listing.id}"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Icon(
-                            painter = painterResource(
-                                id = if (isSaved) {
-                                    R.drawable.ic_nav_heart_filled
-                                } else {
-                                    R.drawable.ic_nav_heart_outline
-                                },
-                            ),
-                            contentDescription = if (isSaved) "Remove from saved" else "Save listing",
-                            tint = if (isSaved) LandsomeHeart else MaterialTheme.colorScheme.onSurfaceVariant,
+                        Text(
+                            text = listing.priceLabel(),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "· ${listing.areaLabel()}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Spacer(Modifier.width(8.dp))
+                    VerificationBadge(status = listing.verificationStatus)
+                }
+
+                Text(
+                    text = listing.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(id = R.drawable.ic_location),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
                     Text(
-                        text = if (isSaved) "Saved" else "Save",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isSaved) LandsomeHeart else MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = buildString {
+                            append(barangayName?.let { "$it, Baybay City" } ?: "Baybay City")
+                            if (landTypeName != null) {
+                                append(" · ")
+                                append(landTypeName)
+                            }
+                            if (listing.isLocalListing) {
+                                append(" · Local draft")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
-                TextButton(onClick = onClick) {
-                    Text("View details")
+                Spacer(Modifier.height(4.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.8f))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = avatarInitial,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = poster,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onToggleSave,
+                            modifier = Modifier.testTag("save-listing-${listing.id}"),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    id = if (isSaved) {
+                                        R.drawable.ic_nav_heart_filled
+                                    } else {
+                                        R.drawable.ic_nav_heart_outline
+                                    },
+                                ),
+                                contentDescription = if (isSaved) "Remove from saved" else "Save listing",
+                                tint = if (isSaved) LandsomeHeart else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .graphicsLayer {
+                                        scaleX = heartScale
+                                        scaleY = heartScale
+                                    },
+                            )
+                        }
+
+                        TextButton(onClick = onClick) {
+                            Text(
+                                text = "View details",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -687,21 +795,83 @@ fun SocialListingCard(
 
 @Composable
 fun LoadingContent(message: String, testTag: String) {
+    val shimmerTransition = rememberInfiniteTransition(label = "shimmer-loading")
+    val shimmerX by shimmerTransition.animateFloat(
+        initialValue = -300f,
+        targetValue = 900f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1250, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "shimmer-x",
+    )
+    val base = MaterialTheme.colorScheme.primaryContainer
+    val highlight = MaterialTheme.colorScheme.surface
+    val shimmerBrush = Brush.linearGradient(
+        colors = listOf(base, highlight, base),
+        start = Offset(shimmerX, 0f),
+        end = Offset(shimmerX + 260f, 180f),
+    )
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 28.dp)
+            .padding(vertical = 12.dp)
             .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
         Text(
             text = message,
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            modifier = Modifier
+                .padding(horizontal = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
         )
+
+        repeat(2) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(172.dp)
+                            .background(shimmerBrush),
+                    )
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.45f)
+                                .height(20.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(shimmerBrush),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.82f)
+                                .height(16.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(shimmerBrush),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.58f)
+                                .height(12.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(shimmerBrush),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -709,8 +879,8 @@ fun LoadingContent(message: String, testTag: String) {
 fun ErrorContent(message: String, onRetry: () -> Unit) {
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+        shape = RoundedCornerShape(20.dp),
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 16.dp)
@@ -719,7 +889,7 @@ fun ErrorContent(message: String, onRetry: () -> Unit) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(20.dp),
+                .padding(22.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -737,7 +907,7 @@ fun ErrorContent(message: String, onRetry: () -> Unit) {
             )
             Button(
                 onClick = onRetry,
-                shape = RoundedCornerShape(999.dp),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.testTag("retry-button"),
             ) {
                 Text("Retry")

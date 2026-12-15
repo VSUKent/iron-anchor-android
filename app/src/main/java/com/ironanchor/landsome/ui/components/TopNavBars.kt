@@ -1,6 +1,10 @@
 package com.ironanchor.landsome.ui.components
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +29,11 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
@@ -63,9 +69,9 @@ fun LandsomeHeaderBar(
                     Image(
                         painter = painterResource(id = R.drawable.ic_brand_landsome),
                         contentDescription = "Landsome logo",
-                        modifier = Modifier.size(30.dp),
+                        modifier = Modifier.size(28.dp),
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(9.dp))
                     Text(
                         text = "Landsome",
                         style = MaterialTheme.typography.titleLarge,
@@ -79,12 +85,13 @@ fun LandsomeHeaderBar(
                 ) {
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                         shape = RoundedCornerShape(999.dp),
                     ) {
                         Text(
                             text = modeBadge,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         )
                     }
@@ -92,7 +99,7 @@ fun LandsomeHeaderBar(
                     IconButton(
                         onClick = onToggleTheme,
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(38.dp)
                             .testTag("header-theme-toggle"),
                     ) {
                         Icon(
@@ -101,7 +108,7 @@ fun LandsomeHeaderBar(
                             ),
                             contentDescription = if (isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
                             tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(21.dp),
+                            modifier = Modifier.size(20.dp),
                         )
                     }
 
@@ -110,7 +117,7 @@ fun LandsomeHeaderBar(
                             IconButton(
                                 onClick = onOpenUpdates,
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(38.dp)
                                     .testTag("buyer-updates-bell"),
                             ) {
                                 Icon(
@@ -121,7 +128,7 @@ fun LandsomeHeaderBar(
                                         "Updates"
                                     },
                                     tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(22.dp),
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                             if (unreadUpdatesCount > 0) {
@@ -163,7 +170,7 @@ fun BuyerBottomBar(
             tonalElevation = 0.dp,
         ) {
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_home,
+                iconRes = if (selectedTab == BuyerTab.HOME) R.drawable.ic_nav_home_filled else R.drawable.ic_nav_home,
                 label = "Home",
                 selected = selectedTab == BuyerTab.HOME,
                 badgeCount = 0,
@@ -183,7 +190,7 @@ fun BuyerBottomBar(
                 onClick = { onSelectTab(BuyerTab.SAVED) },
             )
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_search,
+                iconRes = if (selectedTab == BuyerTab.SEARCH) R.drawable.ic_nav_search_filled else R.drawable.ic_nav_search,
                 label = "Search",
                 selected = selectedTab == BuyerTab.SEARCH,
                 badgeCount = 0,
@@ -191,7 +198,7 @@ fun BuyerBottomBar(
                 onClick = { onSelectTab(BuyerTab.SEARCH) },
             )
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_profile,
+                iconRes = if (selectedTab == BuyerTab.PROFILE) R.drawable.ic_nav_profile_filled else R.drawable.ic_nav_profile,
                 label = "Profile",
                 selected = selectedTab == BuyerTab.PROFILE,
                 badgeCount = 0,
@@ -216,7 +223,7 @@ fun SellerBottomBar(
             tonalElevation = 0.dp,
         ) {
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_home,
+                iconRes = if (selectedTab == SellerTab.MY_POSTS) R.drawable.ic_nav_home_filled else R.drawable.ic_nav_home,
                 label = "My Posts",
                 selected = selectedTab == SellerTab.MY_POSTS,
                 badgeCount = 0,
@@ -224,7 +231,11 @@ fun SellerBottomBar(
                 onClick = { onSelectTab(SellerTab.MY_POSTS) },
             )
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_notifications,
+                iconRes = if (selectedTab == SellerTab.NOTIFICATIONS) {
+                    R.drawable.ic_nav_notifications_filled
+                } else {
+                    R.drawable.ic_nav_notifications
+                },
                 label = "Updates",
                 selected = selectedTab == SellerTab.NOTIFICATIONS,
                 badgeCount = unreadUpdateCount,
@@ -232,7 +243,7 @@ fun SellerBottomBar(
                 onClick = { onSelectTab(SellerTab.NOTIFICATIONS) },
             )
             BottomNavEntry(
-                iconRes = R.drawable.ic_nav_profile,
+                iconRes = if (selectedTab == SellerTab.PROFILE) R.drawable.ic_nav_profile_filled else R.drawable.ic_nav_profile,
                 label = "Profile",
                 selected = selectedTab == SellerTab.PROFILE,
                 badgeCount = 0,
@@ -252,6 +263,15 @@ private fun androidx.compose.foundation.layout.RowScope.BottomNavEntry(
     tag: String,
     onClick: () -> Unit,
 ) {
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected) 1.08f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessMedium,
+        ),
+        label = "nav-scale-$tag",
+    )
+
     NavigationBarItem(
         selected = selected,
         onClick = onClick,
@@ -260,7 +280,12 @@ private fun androidx.compose.foundation.layout.RowScope.BottomNavEntry(
                 Icon(
                     painter = painterResource(id = iconRes),
                     contentDescription = null,
-                    modifier = Modifier.size(23.dp),
+                    modifier = Modifier
+                        .size(22.dp)
+                        .graphicsLayer {
+                            scaleX = iconScale
+                            scaleY = iconScale
+                        },
                 )
                 if (badgeCount > 0) {
                     Box(
@@ -282,7 +307,7 @@ private fun androidx.compose.foundation.layout.RowScope.BottomNavEntry(
         label = { Text(label, style = MaterialTheme.typography.labelSmall) },
         colors = NavigationBarItemDefaults.colors(
             selectedIconColor = MaterialTheme.colorScheme.primary,
-            selectedTextColor = MaterialTheme.colorScheme.primary,
+            selectedTextColor = MaterialTheme.colorScheme.onSurface,
             indicatorColor = MaterialTheme.colorScheme.primaryContainer,
             unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
             unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
