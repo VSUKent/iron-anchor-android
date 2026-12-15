@@ -228,6 +228,7 @@ data class WorkspaceSnapshot(
 interface WorkspaceRepository {
     fun loadSnapshot(): WorkspaceSnapshot
     fun saveSnapshot(snapshot: WorkspaceSnapshot)
+    fun clearTokens(userUuid: String) {}
     fun clearAll()
 }
 
@@ -243,6 +244,7 @@ class InMemoryWorkspaceRepository(
     initialSnapshot: WorkspaceSnapshot = WorkspaceSnapshot(),
 ) : WorkspaceRepository {
     private var snapshot: WorkspaceSnapshot = initialSnapshot
+    val clearedTokenUserUuids: MutableList<String> = mutableListOf()
 
     override fun loadSnapshot(): WorkspaceSnapshot = snapshot
 
@@ -250,8 +252,13 @@ class InMemoryWorkspaceRepository(
         this.snapshot = snapshot
     }
 
+    override fun clearTokens(userUuid: String) {
+        clearedTokenUserUuids += userUuid
+    }
+
     override fun clearAll() {
         snapshot = WorkspaceSnapshot()
+        clearedTokenUserUuids.clear()
     }
 }
 
@@ -323,6 +330,13 @@ class PrefsWorkspaceRepository(
                 )
             }
             prefs.edit().putString(KEY_SNAPSHOT, WorkspaceJsonCodec.encode(redacted)).apply()
+        }
+    }
+
+    override fun clearTokens(userUuid: String) {
+        if (userUuid.isBlank()) return
+        ioExecutor.execute {
+            tokenVault.clearTokens(userUuid)
         }
     }
 

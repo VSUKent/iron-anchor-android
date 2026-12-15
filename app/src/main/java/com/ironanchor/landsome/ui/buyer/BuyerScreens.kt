@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -32,6 +33,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -40,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,21 +50,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ironanchor.landsome.R
-import com.ironanchor.landsome.data.LISTINGS_PAGE_SIZE
 import com.ironanchor.landsome.data.Listing
 import com.ironanchor.landsome.data.ListingFilters
 import com.ironanchor.landsome.data.SellerContactInfo
@@ -78,8 +84,7 @@ import com.ironanchor.landsome.ui.components.VerificationBadge
 import com.ironanchor.landsome.ui.components.areaLabel
 import com.ironanchor.landsome.ui.components.priceLabel
 import com.ironanchor.landsome.ui.components.transactionLabel
-import com.ironanchor.landsome.ui.listings.PriceRangeValidation
-import com.ironanchor.landsome.ui.listings.validatePriceRange
+import kotlinx.coroutines.launch
 
 @Composable
 fun BuyerHomeTab(
@@ -135,32 +140,99 @@ fun BuyerHomeTab(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         item(key = "feed-header") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Baybay City Land Feed",
-                                        style = MaterialTheme.typography.headlineSmall,
-                                        color = MaterialTheme.colorScheme.onBackground,
-                                    )
-                                    Text(
-                                        text = "${feedListings.size} active listing(s) for sale or rent",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                // Tactile quick-search trigger bar
+                                Surface(
+                                    onClick = onOpenSearch,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                    shape = RoundedCornerShape(16.dp),
+                                    shadowElevation = 1.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("home-quick-search-bar"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(id = R.drawable.ic_nav_search),
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(19.dp),
+                                            )
+                                            Column {
+                                                Text(
+                                                    text = "Search Baybay City land",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                                Text(
+                                                    text = "92 barangays · Price · Sale or Rent",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            shape = RoundedCornerShape(999.dp),
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(id = R.drawable.ic_map),
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Text(
+                                                    text = "Map",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Baybay City Land Feed",
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                        )
+                                        Text(
+                                            text = "${feedListings.size} active listing(s) for sale or rent",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     TextButton(
                                         onClick = onRetry,
                                         modifier = Modifier.testTag("feed-refresh-button"),
                                     ) {
-                                        Text("Refresh")
-                                    }
-                                    TextButton(onClick = onOpenSearch) {
-                                        Text("Filter / Map")
+                                        Text(
+                                            text = "Refresh",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
                                 }
                             }
@@ -177,7 +249,7 @@ fun BuyerHomeTab(
                             )
                         }
 
-                        if (state.remoteListings.size >= LISTINGS_PAGE_SIZE) {
+                        if (state.hasMoreRemoteListings) {
                             item(key = "load-more") {
                                 Button(
                                     onClick = onLoadMore,
@@ -491,19 +563,20 @@ fun BuyerSearchTab(
     onLoadMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var minPrice by remember(state.filters) { mutableStateOf(state.filters.minPrice.orEmpty()) }
-    var maxPrice by remember(state.filters) { mutableStateOf(state.filters.maxPrice.orEmpty()) }
+    val focusManager = LocalFocusManager.current
     var showBarangayPicker by remember { mutableStateOf(false) }
     var landTypeMenuOpen by remember { mutableStateOf(false) }
-    var invalidPriceInput by remember { mutableStateOf(false) }
-    val priceValidation = validatePriceRange(minPrice, maxPrice)
+
+    val hasActiveFilters = state.searchText.isNotBlank() ||
+        state.filters.transactionType != null ||
+        state.filters.barangayId != null ||
+        state.filters.landTypeId != null ||
+        !state.filters.searchQuery.isNullOrBlank()
 
     val matchingLocalListings = state.allLocalActiveListings.filter { listing ->
         (state.filters.transactionType == null || listing.transactionType == state.filters.transactionType) &&
             (state.filters.barangayId == null || listing.barangayId == state.filters.barangayId) &&
-            (state.filters.landTypeId == null || listing.landTypeId == state.filters.landTypeId) &&
-            (state.filters.minPrice == null || (listing.price?.toDoubleOrNull() ?: 0.0) >= (state.filters.minPrice.toDoubleOrNull() ?: 0.0)) &&
-            (state.filters.maxPrice == null || (listing.price?.toDoubleOrNull() ?: Double.MAX_VALUE) <= (state.filters.maxPrice.toDoubleOrNull() ?: Double.MAX_VALUE))
+            (state.filters.landTypeId == null || listing.landTypeId == state.filters.landTypeId)
     }
     val combinedFiltered = (matchingLocalListings + state.remoteListings.filterNot { r -> matchingLocalListings.any { it.id == r.id } })
         .filter { it.title.contains(state.searchText, ignoreCase = true) }
@@ -560,29 +633,105 @@ fun BuyerSearchTab(
         OutlinedTextField(
             value = state.searchText,
             onValueChange = onUpdateSearchText,
-            label = { Text("Search loaded titles") },
+            label = { Text("Search Baybay land titles") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            trailingIcon = if (state.searchText.isNotEmpty()) {
+                {
+                    TextButton(
+                        onClick = {
+                            onUpdateSearchText("")
+                            if (!state.filters.searchQuery.isNullOrBlank()) {
+                                onApplyFilters(state.filters.copy(searchQuery = null))
+                            }
+                        },
+                    ) {
+                        Text("Clear")
+                    }
+                }
+            } else {
+                null
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(
+                onSearch = {
+                    focusManager.clearFocus()
+                    onApplyFilters(
+                        state.filters.copy(
+                            searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                            minPrice = null,
+                            maxPrice = null,
+                        ),
+                    )
+                },
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("search-title-input"),
         )
 
         Spacer(Modifier.height(6.dp))
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = state.filters.transactionType == null,
-                onClick = { onApplyFilters(state.filters.copy(transactionType = null)) },
-                label = { Text("All") },
-            )
-            FilterChip(
-                selected = state.filters.transactionType == "sale",
-                onClick = { onApplyFilters(state.filters.copy(transactionType = "sale")) },
-                label = { Text("For Sale") },
-            )
-            FilterChip(
-                selected = state.filters.transactionType == "rent",
-                onClick = { onApplyFilters(state.filters.copy(transactionType = "rent")) },
-                label = { Text("For Rent") },
-            )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = state.filters.transactionType == null,
+                    onClick = {
+                        onApplyFilters(
+                            state.filters.copy(
+                                transactionType = null,
+                                searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                                minPrice = null,
+                                maxPrice = null,
+                            ),
+                        )
+                    },
+                    label = { Text("All") },
+                )
+                FilterChip(
+                    selected = state.filters.transactionType == "sale",
+                    onClick = {
+                        onApplyFilters(
+                            state.filters.copy(
+                                transactionType = "sale",
+                                searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                                minPrice = null,
+                                maxPrice = null,
+                            ),
+                        )
+                    },
+                    label = { Text("For Sale") },
+                )
+                FilterChip(
+                    selected = state.filters.transactionType == "rent",
+                    onClick = {
+                        onApplyFilters(
+                            state.filters.copy(
+                                transactionType = "rent",
+                                searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                                minPrice = null,
+                                maxPrice = null,
+                            ),
+                        )
+                    },
+                    label = { Text("For Rent") },
+                )
+            }
+            if (hasActiveFilters) {
+                TextButton(
+                    onClick = {
+                        focusManager.clearFocus()
+                        onUpdateSearchText("")
+                        onApplyFilters(ListingFilters())
+                    },
+                    modifier = Modifier.testTag("search-clear-filters"),
+                ) {
+                    Text("Reset")
+                }
+            }
         }
 
         Row(
@@ -617,7 +766,14 @@ fun BuyerSearchTab(
                         text = { Text("All land types") },
                         onClick = {
                             landTypeMenuOpen = false
-                            onApplyFilters(state.filters.copy(landTypeId = null))
+                            onApplyFilters(
+                                state.filters.copy(
+                                    landTypeId = null,
+                                    searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                                    minPrice = null,
+                                    maxPrice = null,
+                                ),
+                            )
                         },
                     )
                     state.landTypes.forEach { landType ->
@@ -625,81 +781,19 @@ fun BuyerSearchTab(
                             text = { Text(landType.name) },
                             onClick = {
                                 landTypeMenuOpen = false
-                                onApplyFilters(state.filters.copy(landTypeId = landType.id))
+                                onApplyFilters(
+                                    state.filters.copy(
+                                        landTypeId = landType.id,
+                                        searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                                        minPrice = null,
+                                        maxPrice = null,
+                                    ),
+                                )
                             },
                         )
                     }
                 }
             }
-        }
-
-        Spacer(Modifier.height(6.dp))
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = minPrice,
-                onValueChange = {
-                    minPrice = it
-                    invalidPriceInput = false
-                },
-                label = { Text("Min price (₱)") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("min-price"),
-            )
-            OutlinedTextField(
-                value = maxPrice,
-                onValueChange = {
-                    maxPrice = it
-                    invalidPriceInput = false
-                },
-                label = { Text("Max price (₱)") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("max-price"),
-            )
-        }
-
-        Spacer(Modifier.height(6.dp))
-
-        Button(
-            onClick = {
-                when (val validation = priceValidation) {
-                    PriceRangeValidation.Invalid -> invalidPriceInput = true
-                    is PriceRangeValidation.Valid -> {
-                        invalidPriceInput = false
-                        onApplyFilters(
-                            state.filters.copy(
-                                searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
-                                minPrice = validation.minimum,
-                                maxPrice = validation.maximum,
-                            ),
-                        )
-                    }
-                }
-            },
-            shape = RoundedCornerShape(999.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("apply-price-filters"),
-        ) {
-            Text("Apply filters")
-        }
-
-        if (invalidPriceInput) {
-            Text(
-                text = "Enter non-negative prices and make sure the minimum does not exceed the maximum.",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .testTag("price-validation-error")
-                    .semantics { liveRegion = LiveRegionMode.Polite },
-            )
         }
 
         Spacer(Modifier.height(8.dp))
@@ -761,7 +855,7 @@ fun BuyerSearchTab(
                             onClick = { onOpenListing(listing.id) },
                         )
                     }
-                    if (state.remoteListings.size >= LISTINGS_PAGE_SIZE) {
+                    if (state.hasMoreRemoteListings) {
                         item(key = "search-load-more") {
                             Button(
                                 onClick = onLoadMore,
@@ -785,7 +879,14 @@ fun BuyerSearchTab(
             selectedId = state.filters.barangayId,
             allowAllOption = true,
             onSelect = { chosen ->
-                onApplyFilters(state.filters.copy(barangayId = chosen?.id))
+                onApplyFilters(
+                    state.filters.copy(
+                        barangayId = chosen?.id,
+                        searchQuery = state.searchText.trim().takeIf(String::isNotEmpty),
+                        minPrice = null,
+                        maxPrice = null,
+                    ),
+                )
             },
             onDismiss = { showBarangayPicker = false },
         )
@@ -803,10 +904,12 @@ fun ProfileTab(
     onReplayOnboarding: () -> Unit,
     onRequestSignIn: () -> Unit,
     onSignOut: () -> Unit,
-    onDeleteAccount: () -> Unit,
+    onDeleteAccount: suspend () -> String?,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
 
     // Keyed by currentUserUuid + defaultSellerContact so switching accounts NEVER shows stale text!
     var phoneInput by remember(state.currentUserUuid, state.defaultSellerContact) {
@@ -819,6 +922,7 @@ fun ProfileTab(
     var barangaySearch by remember { mutableStateOf("") }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var deleteConfirmText by remember { mutableStateOf("") }
+    var deleteError by remember { mutableStateOf<String?>(null) }
 
     val filteredBarangays = remember(state.barangays, barangaySearch) {
         val q = barangaySearch.trim()
@@ -1006,7 +1110,13 @@ fun ProfileTab(
                         onValueChange = { phoneInput = it; contactError = null },
                         label = { Text("Phone / Mobile Number (e.g., 0917...)") },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Phone,
+                            imeAction = ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("profile-phone-input"),
@@ -1016,6 +1126,10 @@ fun ProfileTab(
                         onValueChange = { messengerInput = it; contactError = null },
                         label = { Text("Facebook / Messenger handle or link") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("profile-messenger-input"),
@@ -1069,6 +1183,10 @@ fun ProfileTab(
                     onValueChange = { barangaySearch = it },
                     label = { Text("Search barangay alerts...") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(
+                        onSearch = { focusManager.clearFocus() },
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 filteredBarangays.forEach { barangay ->
@@ -1121,6 +1239,7 @@ fun ProfileTab(
                     OutlinedButton(
                         onClick = {
                             deleteConfirmText = ""
+                            deleteError = null
                             showDeleteDialog = true
                         },
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
@@ -1153,13 +1272,16 @@ fun ProfileTab(
 
     if (showDeleteDialog) {
         AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
+            onDismissRequest = { if (!state.isDeletingAccount) showDeleteDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
             title = {
                 Text("Delete your account?", color = MaterialTheme.colorScheme.error)
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "This permanently removes your seller contact details, saved favorites, barangay alerts, drafts, published local listings, photos, and updates for ${state.currentDisplayName} on this device.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -1170,22 +1292,47 @@ fun ProfileTab(
                     )
                     OutlinedTextField(
                         value = deleteConfirmText,
-                        onValueChange = { deleteConfirmText = it },
+                        onValueChange = {
+                            deleteConfirmText = it
+                            deleteError = null
+                        },
                         label = { Text("Type DELETE") },
                         singleLine = true,
+                        enabled = !state.isDeletingAccount,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("delete-account-confirm-input"),
                     )
+                    if (deleteError != null) {
+                        Text(
+                            text = deleteError.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        showDeleteDialog = false
-                        onDeleteAccount()
+                        if (state.isDeletingAccount) return@Button
+                        focusManager.clearFocus()
+                        deleteError = null
+                        scope.launch {
+                            val err = onDeleteAccount()
+                            if (err == null) {
+                                showDeleteDialog = false
+                            } else {
+                                deleteError = err
+                            }
+                        }
                     },
-                    enabled = deleteConfirmText.trim().equals("DELETE", ignoreCase = true),
+                    enabled = !state.isDeletingAccount &&
+                        deleteConfirmText.trim().equals("DELETE", ignoreCase = true),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
@@ -1193,11 +1340,24 @@ fun ProfileTab(
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier.testTag("confirm-delete-account-button"),
                 ) {
-                    Text("Permanently Delete")
+                    if (state.isDeletingAccount) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.onError,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Deleting...")
+                    } else {
+                        Text("Permanently Delete")
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteDialog = false }) {
+                TextButton(
+                    enabled = !state.isDeletingAccount,
+                    onClick = { showDeleteDialog = false },
+                ) {
                     Text("Cancel")
                 }
             },

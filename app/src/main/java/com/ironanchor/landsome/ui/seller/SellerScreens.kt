@@ -25,9 +25,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -52,11 +55,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -102,6 +108,7 @@ fun SellerMyPostsTab(
     var statusFilter by remember { mutableStateOf("all") }
     var actionError by remember { mutableStateOf<String?>(null) }
     var busyListingId by remember { mutableStateOf<String?>(null) }
+    var listingPendingDelete by remember { mutableStateOf<SellerListingDraft?>(null) }
 
     val filtered = state.sellerListings.filter {
         statusFilter == "all" || it.status == statusFilter
@@ -344,14 +351,7 @@ fun SellerMyPostsTab(
                                 }
                                 TextButton(
                                     enabled = busyListingId == null,
-                                    onClick = {
-                                        busyListingId = draft.id
-                                        actionError = null
-                                        scope.launch {
-                                            onDeleteListing(draft.id)
-                                            busyListingId = null
-                                        }
-                                    },
+                                    onClick = { listingPendingDelete = draft },
                                 ) {
                                     Text("Delete", color = MaterialTheme.colorScheme.error)
                                 }
@@ -361,6 +361,51 @@ fun SellerMyPostsTab(
                 }
             }
         }
+    }
+
+    listingPendingDelete?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { if (busyListingId == null) listingPendingDelete = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = { Text("Delete listing?", color = MaterialTheme.colorScheme.error) },
+            text = {
+                Text(
+                    text = "Are you sure you want to delete \"${pending.title.ifBlank { "Untitled listing" }}\"? This will remove the listing, photos, and any attached verification documents.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = busyListingId == null,
+                    onClick = {
+                        val targetId = pending.id
+                        listingPendingDelete = null
+                        busyListingId = targetId
+                        actionError = null
+                        scope.launch {
+                            onDeleteListing(targetId)
+                            busyListingId = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("confirm-delete-listing-button"),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = busyListingId == null,
+                    onClick = { listingPendingDelete = null },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -653,6 +698,7 @@ fun ListingEditorScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
     var title by remember(initialDraft) { mutableStateOf(initialDraft?.title.orEmpty()) }
@@ -673,6 +719,8 @@ fun ListingEditorScreen(
     var mapLinkError by remember(initialDraft) { mutableStateOf<String?>(null) }
     val initialDocuments = remember(initialDraft) { initialDraft?.effectiveDocuments().orEmpty() }
     var attachedDocuments by remember(initialDraft) { mutableStateOf(initialDocuments) }
+    var pendingRemovedDocPaths by remember(initialDraft) { mutableStateOf<List<String>>(emptyList()) }
+    var newlyImportedDocPaths by remember(initialDraft) { mutableStateOf<List<String>>(emptyList()) }
     var selectedDocType by remember(initialDraft) { mutableStateOf("TCT / OCT Title") }
     var isImportingDocument by remember { mutableStateOf(false) }
     var localPhotoPaths by remember(initialDraft) { mutableStateOf(initialDraft?.localPhotoPaths ?: emptyList()) }
@@ -756,6 +804,7 @@ fun ListingEditorScreen(
                         cloudStoragePath = null,
                     )
                     attachedDocuments = attachedDocuments + added
+                    newlyImportedDocPaths = newlyImportedDocPaths + outcome.document.localPath
                     errorMessage = null
                 }
                 is DocumentImportOutcome.Error -> {
@@ -834,7 +883,13 @@ fun ListingEditorScreen(
                 text = if (initialDraft == null) "Post Land Listing" else "Edit Land Listing",
                 style = MaterialTheme.typography.headlineSmall,
             )
-            TextButton(onClick = onCancel) {
+            TextButton(
+                onClick = {
+                    focusManager.clearFocus()
+                    newlyImportedDocPaths.forEach(LocalDocumentManager::deleteDocumentFile)
+                    onCancel()
+                },
+            ) {
                 Text("Cancel")
             }
         }
@@ -844,6 +899,8 @@ fun ListingEditorScreen(
             onValueChange = { title = it; errorMessage = null },
             label = { Text("Listing title *") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("editor-title"),
@@ -868,7 +925,11 @@ fun ListingEditorScreen(
                 onValueChange = { price = it; errorMessage = null },
                 label = { Text("Price (₱) *") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Decimal,
+                    imeAction = ImeAction.Next,
+                ),
+                keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("editor-price"),
@@ -898,7 +959,11 @@ fun ListingEditorScreen(
                 onValueChange = { areaValue = it; errorMessage = null },
                 label = { Text("Area *") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Decimal,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("editor-area"),
@@ -1088,6 +1153,11 @@ fun ListingEditorScreen(
             },
             isError = mapLinkError != null,
             singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Uri,
+                imeAction = ImeAction.Next,
+            ),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             trailingIcon = if (mapLink.isNotBlank()) {
                 {
                     TextButton(
@@ -1115,7 +1185,11 @@ fun ListingEditorScreen(
             onValueChange = { contactPhone = it; errorMessage = null },
             label = { Text("Phone / Mobile Number") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Phone,
+                imeAction = ImeAction.Next,
+            ),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("editor-contact-phone"),
@@ -1125,6 +1199,8 @@ fun ListingEditorScreen(
             onValueChange = { contactMessenger = it; errorMessage = null },
             label = { Text("Facebook / Messenger account or link") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("editor-contact-messenger"),
@@ -1145,6 +1221,8 @@ fun ListingEditorScreen(
             onValueChange = { roadAccess = it },
             label = { Text("Road access (e.g., Barangay concrete road)") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -1152,6 +1230,8 @@ fun ListingEditorScreen(
             onValueChange = { waterSource = it },
             label = { Text("Water source (e.g., Deep well, spring)") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier.fillMaxWidth(),
         )
         Row(
@@ -1167,6 +1247,8 @@ fun ListingEditorScreen(
             onValueChange = { terrain = it },
             label = { Text("Terrain (e.g., Flat, gently sloping)") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Down) }),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -1174,6 +1256,8 @@ fun ListingEditorScreen(
             onValueChange = { cropsOrTrees = it },
             label = { Text("Crops or trees (e.g., Coconut, banana)") },
             singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -1274,7 +1358,9 @@ fun ListingEditorScreen(
                             TextButton(
                                 enabled = !isSaving,
                                 onClick = {
-                                    LocalDocumentManager.deleteDocumentFile(doc.localPath)
+                                    doc.localPath?.takeIf(String::isNotBlank)?.let { removedPath ->
+                                        pendingRemovedDocPaths = pendingRemovedDocPaths + removedPath
+                                    }
                                     attachedDocuments = attachedDocuments.filterNot { it.id == doc.id }
                                 },
                                 modifier = Modifier.testTag("remove-verification-document-${doc.id}"),
@@ -1327,8 +1413,17 @@ fun ListingEditorScreen(
             OutlinedButton(
                 enabled = !isSaving,
                 onClick = {
+                    focusManager.clearFocus()
                     errorMessage = null
-                    scope.launch { errorMessage = onSave(buildDraft(), false) }
+                    scope.launch {
+                        val err = onSave(buildDraft(), false)
+                        if (err == null) {
+                            pendingRemovedDocPaths.forEach(LocalDocumentManager::deleteDocumentFile)
+                            pendingRemovedDocPaths = emptyList()
+                            newlyImportedDocPaths = emptyList()
+                        }
+                        errorMessage = err
+                    }
                 },
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
@@ -1340,8 +1435,17 @@ fun ListingEditorScreen(
             Button(
                 enabled = !isSaving,
                 onClick = {
+                    focusManager.clearFocus()
                     errorMessage = null
-                    scope.launch { errorMessage = onSave(buildDraft(), true) }
+                    scope.launch {
+                        val err = onSave(buildDraft(), true)
+                        if (err == null) {
+                            pendingRemovedDocPaths.forEach(LocalDocumentManager::deleteDocumentFile)
+                            pendingRemovedDocPaths = emptyList()
+                            newlyImportedDocPaths = emptyList()
+                        }
+                        errorMessage = err
+                    }
                 },
                 shape = RoundedCornerShape(999.dp),
                 modifier = Modifier
@@ -1361,6 +1465,7 @@ fun ListingEditorScreen(
                 }
             }
         }
+        Spacer(Modifier.height(12.dp))
     }
 
     if (showBarangayPicker) {

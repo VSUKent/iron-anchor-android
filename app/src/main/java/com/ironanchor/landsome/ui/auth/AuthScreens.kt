@@ -11,11 +11,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -42,14 +45,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ironanchor.landsome.R
@@ -113,11 +120,15 @@ fun LoginScreen(
     googleSignInInvoker: (suspend () -> GoogleSignInOutcome)? = null,
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     var isCreateAccountMode by remember { mutableStateOf(false) }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var confirmPasswordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var isGoogleSigningIn by remember { mutableStateOf(false) }
@@ -128,15 +139,46 @@ fun LoginScreen(
     var resetFeedback by remember { mutableStateOf<String?>(null) }
     var resetIsError by remember { mutableStateOf(false) }
 
+    fun submitEmailForm() {
+        if (isEmailSubmitting || isGoogleSigningIn) return
+        focusManager.clearFocus()
+        errorMessage = null
+        infoMessage = null
+        if (isCreateAccountMode && password != confirmPassword) {
+            errorMessage = "Passwords do not match."
+            return
+        }
+        passwordVisible = false
+        confirmPasswordVisible = false
+        isEmailSubmitting = true
+        scope.launch {
+            if (isCreateAccountMode) {
+                val (ok, msg) = onEmailSignUp(email, password, displayName)
+                if (ok && msg != null) {
+                    infoMessage = msg
+                    confirmPassword = ""
+                    isCreateAccountMode = false
+                } else if (!ok) {
+                    errorMessage = msg
+                }
+            } else {
+                errorMessage = onEmailSignIn(email, password)
+            }
+            isEmailSubmitting = false
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 20.dp)
+            .padding(horizontal = 24.dp, vertical = 14.dp)
             .testTag("login-screen"),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.Top,
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -266,6 +308,10 @@ fun LoginScreen(
                         },
                         label = { Text("Full name") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("login-display-name"),
@@ -281,7 +327,13 @@ fun LoginScreen(
                     },
                     label = { Text("Email address") },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Email,
+                        imeAction = ImeAction.Next,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("login-username"),
@@ -295,12 +347,87 @@ fun LoginScreen(
                     },
                     label = { Text("Password (6+ characters)") },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (passwordVisible) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { passwordVisible = !passwordVisible },
+                            modifier = Modifier.testTag("login-password-visibility-toggle"),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    id = if (passwordVisible) R.drawable.ic_visibility_off else R.drawable.ic_visibility,
+                                ),
+                                contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = if (isCreateAccountMode) ImeAction.Next else ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                        onDone = { submitEmailForm() },
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("login-password"),
                 )
+
+                if (isCreateAccountMode) {
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = {
+                            confirmPassword = it
+                            errorMessage = null
+                        },
+                        label = { Text("Confirm password") },
+                        singleLine = true,
+                        visualTransformation = if (confirmPasswordVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { confirmPasswordVisible = !confirmPasswordVisible },
+                                modifier = Modifier.testTag("login-confirm-password-visibility-toggle"),
+                            ) {
+                                Icon(
+                                    painter = painterResource(
+                                        id = if (confirmPasswordVisible) {
+                                            R.drawable.ic_visibility_off
+                                        } else {
+                                            R.drawable.ic_visibility
+                                        },
+                                    ),
+                                    contentDescription = if (confirmPasswordVisible) {
+                                        "Hide confirm password"
+                                    } else {
+                                        "Show confirm password"
+                                    },
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        },
+                        isError = confirmPassword.isNotEmpty() && confirmPassword != password,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { submitEmailForm() },
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("login-confirm-password"),
+                    )
+                }
 
                 if (!isCreateAccountMode) {
                     Row(
@@ -344,26 +471,7 @@ fun LoginScreen(
                 }
 
                 OutlinedButton(
-                    onClick = {
-                        if (isEmailSubmitting || isGoogleSigningIn) return@OutlinedButton
-                        errorMessage = null
-                        infoMessage = null
-                        isEmailSubmitting = true
-                        scope.launch {
-                            if (isCreateAccountMode) {
-                                val (ok, msg) = onEmailSignUp(email, password, displayName)
-                                if (ok && msg != null) {
-                                    infoMessage = msg
-                                    isCreateAccountMode = false
-                                } else if (!ok) {
-                                    errorMessage = msg
-                                }
-                            } else {
-                                errorMessage = onEmailSignIn(email, password)
-                            }
-                            isEmailSubmitting = false
-                        }
-                    },
+                    onClick = { submitEmailForm() },
                     enabled = !isEmailSubmitting && !isGoogleSigningIn,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
                     shape = RoundedCornerShape(999.dp),
@@ -392,6 +500,9 @@ fun LoginScreen(
                     TextButton(
                         onClick = {
                             isCreateAccountMode = !isCreateAccountMode
+                            confirmPassword = ""
+                            passwordVisible = false
+                            confirmPasswordVisible = false
                             errorMessage = null
                             infoMessage = null
                         },
@@ -433,7 +544,10 @@ fun LoginScreen(
             containerColor = MaterialTheme.colorScheme.surface,
             title = { Text("Reset password") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Text(
                         text = "Enter your account email and we will send you a password reset link.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -447,7 +561,13 @@ fun LoginScreen(
                         },
                         label = { Text("Email address") },
                         singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Email,
+                            imeAction = ImeAction.Done,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onDone = { focusManager.clearFocus() },
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("forgot-email-input"),
@@ -516,8 +636,10 @@ fun ModeChooserScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 32.dp)
+            .padding(horizontal = 24.dp, vertical = 28.dp)
             .testTag("mode-chooser-screen"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -531,26 +653,48 @@ fun ModeChooserScreen(
         Card(
             onClick = { onSelectMode(AppMode.BUYER) },
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary),
-            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.25.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+            shape = RoundedCornerShape(22.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("mode-buy-card"),
         ) {
             Column(
                 modifier = Modifier.padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "Buyer / Renter",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = "Buy / Rent",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_nav_search),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "Buyer / Renter",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "Buy / Rent",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 Text(
                     text = "Browse verified Baybay City land listings for sale or rent, explore the live map, save favorites, compare parcels, and contact owners directly.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -559,31 +703,53 @@ fun ModeChooserScreen(
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
         Card(
             onClick = { onSelectMode(AppMode.SELLER) },
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(22.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("mode-sell-card"),
         ) {
             Column(
                 modifier = Modifier.padding(22.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = "Seller / Magpa-rent",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-                Text(
-                    text = "Sell / Rent Out",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(id = R.drawable.ic_location),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = "Seller / Magpa-rent",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                        Text(
+                            text = "Sell / Rent Out",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
                 Text(
                     text = "Post land for sale or rent with real photos, live map pins, and your direct phone or Facebook/Messenger contact.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -601,7 +767,10 @@ fun ModeChooserScreen(
         )
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = onSignOut) {
-            Text("Switch account / Sign out")
+            Text(
+                text = "Switch account / Sign out",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

@@ -591,6 +591,102 @@ class LandsomeAppStateHolderTest {
         assertNull(holder.saveSellerListing(zeroDocs, publish = true))
         assertEquals("unverified", holder.state.sellerListings.first().verificationStatus)
     }
+
+    @Test
+    fun signOutAndAccountDeletionClearEncryptedTokens() {
+        val workspace = InMemoryWorkspaceRepository()
+        val holder = LandsomeAppStateHolder(StubListingsRepository(), workspace, FakeEmailAuthService())
+        holder.completeOnboarding()
+
+        holder.signInWithGoogleAccount("Kent", "kent@gmail.com")
+        val uidA = holder.state.currentUserUuid!!
+        holder.signOut()
+        assertTrue(uidA in workspace.clearedTokenUserUuids)
+
+        holder.signInWithGoogleAccount("Jayvee", "jayvee@gmail.com")
+        val uidB = holder.state.currentUserUuid!!
+        holder.deleteCurrentAccount()
+        assertTrue(uidB in workspace.clearedTokenUserUuids)
+    }
+
+    @Test
+    fun cancelSignInPromptReturnsGuestBackToBuyerShell() {
+        val workspace = InMemoryWorkspaceRepository()
+        val holder = LandsomeAppStateHolder(StubListingsRepository(), workspace, FakeEmailAuthService())
+        holder.completeOnboarding()
+        holder.continueAsGuest()
+        assertEquals(RootScreen.BuyerShell, holder.state.rootScreen)
+
+        holder.requestSignIn("Sign in to save favorites.")
+        assertEquals(RootScreen.Login, holder.state.rootScreen)
+        assertNotNull(holder.state.signInPromptReason)
+
+        holder.cancelSignInPrompt()
+        assertEquals(RootScreen.BuyerShell, holder.state.rootScreen)
+        assertNull(holder.state.signInPromptReason)
+    }
+
+    @Test
+    fun hasMoreRemoteListingsTurnsFalseAfterFinalPage() = runBlocking {
+        val pagedRepo = object : ListingsRepository {
+            override suspend fun getBarangays(): List<CatalogEntry> = listOf(BRGY_1)
+            override suspend fun getLandTypes(): List<CatalogEntry> = listOf(TYPE_1)
+            override suspend fun getListings(filters: ListingFilters): List<Listing> {
+                return if (filters.offset == 0) {
+                    (1..20).map { i ->
+                        REMOTE_LISTING_1.copy(id = "page1-$i", title = "Lot $i")
+                    }
+                } else {
+                    listOf(REMOTE_LISTING_2.copy(id = "page2-1", title = "Final Lot"))
+                }
+            }
+
+            override suspend fun getListingDetails(listingId: String): ListingDetails =
+                ListingDetails(REMOTE_LISTING_1, emptyList(), null, null, null, null, null, null)
+        }
+        val holder = LandsomeAppStateHolder(pagedRepo, InMemoryWorkspaceRepository(), FakeEmailAuthService())
+        holder.completeOnboarding()
+        holder.continueAsGuest()
+
+        holder.loadCatalogAndListings()
+        assertEquals(20, holder.state.remoteListings.size)
+        assertTrue(holder.state.hasMoreRemoteListings)
+
+        holder.loadMore()
+        assertEquals(21, holder.state.remoteListings.size)
+        assertFalse(holder.state.hasMoreRemoteListings)
+    }
+
+    @Test
+    fun refreshUpdatesPreservesActiveSearchFilters() = runBlocking {
+        val filteringRepo = object : ListingsRepository {
+            override suspend fun getBarangays(): List<CatalogEntry> = listOf(BRGY_1)
+            override suspend fun getLandTypes(): List<CatalogEntry> = listOf(TYPE_1)
+            override suspend fun getListings(filters: ListingFilters): List<Listing> {
+                val all = listOf(REMOTE_LISTING_1, REMOTE_LISTING_2)
+                return filters.transactionType?.let { tx ->
+                    all.filter { it.transactionType == tx }
+                } ?: all
+            }
+
+            override suspend fun getListingDetails(listingId: String): ListingDetails =
+                ListingDetails(REMOTE_LISTING_1, emptyList(), null, null, null, null, null, null)
+        }
+        val holder = LandsomeAppStateHolder(filteringRepo, InMemoryWorkspaceRepository(), FakeEmailAuthService())
+        holder.completeOnboarding()
+        holder.signInWithGoogleAccount("Kent", "kent@gmail.com")
+        holder.chooseMode(AppMode.BUYER)
+        holder.loadCatalogAndListings()
+
+        holder.applyFilters(ListingFilters(transactionType = "rent"))
+        assertEquals(1, holder.state.remoteListings.size)
+        assertEquals("rent", holder.state.remoteListings.first().transactionType)
+
+        holder.refreshUpdatesFromLiveFeed()
+        assertEquals("rent", holder.state.filters.transactionType)
+        assertEquals(1, holder.state.remoteListings.size)
+        assertEquals("rent", holder.state.remoteListings.first().transactionType)
+    }
 }
 
 private val BRGY_1 = CatalogEntry("11111111-1111-4111-8111-000000000001", "Guadalupe")

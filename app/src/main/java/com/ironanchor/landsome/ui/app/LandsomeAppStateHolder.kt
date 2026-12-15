@@ -38,11 +38,13 @@ import com.ironanchor.landsome.data.WorkspaceNotification
 import com.ironanchor.landsome.data.WorkspaceRepository
 import com.ironanchor.landsome.data.WorkspaceSnapshot
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
@@ -94,8 +96,10 @@ data class LandsomeUiState(
     // Public API browse & detail state
     val isLoading: Boolean = false,
     val isLoadingMore: Boolean = false,
+    val hasMoreRemoteListings: Boolean = false,
     val isRefreshingUpdates: Boolean = false,
     val isSavingListing: Boolean = false,
+    val isDeletingAccount: Boolean = false,
     val error: String? = null,
     val remoteListings: List<Listing> = emptyList(),
     val allLocalActiveListings: List<Listing> = emptyList(),
@@ -153,10 +157,11 @@ class LandsomeAppStateHolder(
     private val workspaceRepository: WorkspaceRepository,
     private val emailAuthService: EmailAuthService? = null,
     private val cloudListingsGateway: CloudListingsGateway = NoOpCloudListingsGateway(),
+    private val stateDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
 ) : ViewModel() {
 
     private var accountsMap: MutableMap<String, AccountWorkspaceData> = mutableMapOf()
-    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val backgroundScope = CoroutineScope(SupervisorJob() + stateDispatcher)
     private var noticeSeq: Long = 0L
     private var hasLoadedCatalog = false
 
@@ -436,8 +441,10 @@ class LandsomeAppStateHolder(
                     refreshToken = refreshed.refreshToken?.takeIf(String::isNotBlank) ?: signedIn.refreshToken,
                     expiresAtEpochSec = refreshed.expiresAtEpochSec ?: signedIn.expiresAtEpochSec,
                 )
-                state = state.copy(session = updatedSession)
-                persistWorkspace()
+                withContext(stateDispatcher) {
+                    state = state.copy(session = updatedSession)
+                    persistWorkspace()
+                }
                 nextToken
             }
             else -> if (forceRefresh) null else currentToken
@@ -697,8 +704,28 @@ class LandsomeAppStateHolder(
         )
     }
 
+    fun cancelSignInPrompt() {
+        if (state.rootScreen != RootScreen.Login || state.signInPromptReason == null) return
+        val nextRoot = when (state.session) {
+            UserSession.Guest -> RootScreen.BuyerShell
+            is UserSession.SignedIn -> when (state.activeMode) {
+                AppMode.SELLER -> RootScreen.SellerShell
+                else -> RootScreen.BuyerShell
+            }
+            UserSession.SignedOut -> RootScreen.Login
+        }
+        state = state.copy(
+            rootScreen = nextRoot,
+            signInPromptReason = null,
+        )
+    }
+
     fun signOut() {
+        val previousUid = state.currentUserUuid
         syncCurrentAccountIntoMap()
+        if (previousUid != null) {
+            workspaceRepository.clearTokens(previousUid)
+        }
         state = state.copy(
             session = UserSession.SignedOut,
             activeMode = null,
@@ -733,24 +760,30 @@ class LandsomeAppStateHolder(
      * and then permanently deletes all local account data on this device.
      */
     suspend fun deleteCurrentAccountWithCloud(): String? {
-        if (state.session is UserSession.SignedIn && cloudListingsGateway !is NoOpCloudListingsGateway) {
-            val token = ensureFreshAccessToken()
-            if (!token.isNullOrBlank()) {
-                var res = cloudListingsGateway.deleteAccount(token)
-                if (res is CloudMutationResult.Failure && res.isAuthError) {
-                    val refreshed = ensureFreshAccessToken(forceRefresh = true)
-                    if (!refreshed.isNullOrBlank()) {
-                        res = cloudListingsGateway.deleteAccount(refreshed)
+        if (state.isDeletingAccount) return null
+        state = state.copy(isDeletingAccount = true)
+        try {
+            if (state.session is UserSession.SignedIn && cloudListingsGateway !is NoOpCloudListingsGateway) {
+                val token = ensureFreshAccessToken()
+                if (!token.isNullOrBlank()) {
+                    var res = cloudListingsGateway.deleteAccount(token)
+                    if (res is CloudMutationResult.Failure && res.isAuthError) {
+                        val refreshed = ensureFreshAccessToken(forceRefresh = true)
+                        if (!refreshed.isNullOrBlank()) {
+                            res = cloudListingsGateway.deleteAccount(refreshed)
+                        }
+                    }
+                    if (res is CloudMutationResult.Failure) {
+                        state = state.copy(snackbarNotice = nextNotice("Could not delete cloud account: ${res.message}"))
+                        return res.message
                     }
                 }
-                if (res is CloudMutationResult.Failure) {
-                    state = state.copy(snackbarNotice = nextNotice("Could not delete cloud account: ${res.message}"))
-                    return res.message
-                }
             }
+            deleteCurrentAccount()
+            return null
+        } finally {
+            state = state.copy(isDeletingAccount = false)
         }
-        deleteCurrentAccount()
-        return null
     }
 
     /**
@@ -759,6 +792,7 @@ class LandsomeAppStateHolder(
      */
     fun deleteCurrentAccount() {
         val uid = state.currentUserUuid ?: return
+        workspaceRepository.clearTokens(uid)
         state.sellerListings.forEach { draft ->
             draft.localPhotoPaths.forEach(LocalPhotoManager::deletePhotoFile)
             LocalDocumentManager.deleteDocumentFile(draft.localDocumentPath)
@@ -879,6 +913,7 @@ class LandsomeAppStateHolder(
             state = state.copy(
                 isLoading = false,
                 remoteListings = hydratedListings,
+                hasMoreRemoteListings = hydratedListings.size >= LISTINGS_PAGE_SIZE,
                 barangays = mergedBarangays,
                 landTypes = landTypes,
                 filters = state.filters.copy(offset = 0),
@@ -898,12 +933,27 @@ class LandsomeAppStateHolder(
         if (!state.isSignedIn) return
         state = state.copy(isRefreshingUpdates = true)
         try {
-            val rawListings = listingsRepository.getListings(ListingFilters(offset = 0))
-            val freshListings = hydrateRemoteListingPhotos(rawListings)
-            state = state.copy(remoteListings = freshListings, isRefreshingUpdates = false)
+            val alertFeedRaw = listingsRepository.getListings(ListingFilters(offset = 0))
+            val alertFeed = hydrateRemoteListingPhotos(alertFeedRaw)
+            val hasActiveFilters = state.filters.transactionType != null ||
+                state.filters.barangayId != null ||
+                state.filters.landTypeId != null ||
+                !state.filters.searchQuery.isNullOrBlank() ||
+                !state.filters.minPrice.isNullOrBlank() ||
+                !state.filters.maxPrice.isNullOrBlank()
+            val refreshedFeed = if (hasActiveFilters) {
+                hydrateRemoteListingPhotos(listingsRepository.getListings(state.filters.copy(offset = 0)))
+            } else {
+                alertFeed
+            }
+            state = state.copy(
+                remoteListings = refreshedFeed,
+                hasMoreRemoteListings = refreshedFeed.size >= LISTINGS_PAGE_SIZE,
+                isRefreshingUpdates = false,
+            )
             val newVerificationUpdates = syncMyListingsFromCloud()
             syncSubscribedBarangayAlerts(
-                freshListings,
+                alertFeed,
                 state.barangays,
                 notifyIfNone = newVerificationUpdates == 0,
             )
@@ -1035,7 +1085,11 @@ class LandsomeAppStateHolder(
         try {
             val rawListings = listingsRepository.getListings(resetFilters)
             val listings = hydrateRemoteListingPhotos(rawListings)
-            state = state.copy(isLoading = false, remoteListings = listings)
+            state = state.copy(
+                isLoading = false,
+                remoteListings = listings,
+                hasMoreRemoteListings = listings.size >= LISTINGS_PAGE_SIZE,
+            )
         } catch (cancelled: CancellationException) {
             state = state.copy(isLoading = false)
             throw cancelled
@@ -1045,15 +1099,18 @@ class LandsomeAppStateHolder(
     }
 
     suspend fun loadMore() {
-        if (state.isLoadingMore || state.remoteListings.size < LISTINGS_PAGE_SIZE) return
+        if (state.isLoadingMore || !state.hasMoreRemoteListings) return
         state = state.copy(isLoadingMore = true, error = null)
         val nextOffset = state.remoteListings.size
         try {
             val rawNextPage = listingsRepository.getListings(state.filters.copy(offset = nextOffset))
             val nextPage = hydrateRemoteListingPhotos(rawNextPage)
+            val existingIds = state.remoteListings.mapTo(mutableSetOf()) { it.id }
+            val distinctNext = nextPage.filterNot { it.id in existingIds }
             state = state.copy(
                 isLoadingMore = false,
-                remoteListings = state.remoteListings + nextPage,
+                remoteListings = state.remoteListings + distinctNext,
+                hasMoreRemoteListings = nextPage.size >= LISTINGS_PAGE_SIZE && distinctNext.isNotEmpty(),
                 filters = state.filters.copy(offset = nextOffset),
             )
         } catch (cancelled: CancellationException) {

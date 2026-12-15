@@ -24,6 +24,7 @@ import com.ironanchor.landsome.data.WorkspaceRepositoryProvider
 import com.ironanchor.landsome.ui.app.LandsomeApp
 import com.ironanchor.landsome.ui.app.LandsomeAppStateHolder
 import com.ironanchor.landsome.ui.theme.LandsomeTheme
+import kotlinx.coroutines.Dispatchers
 import java.io.File
 
 open class MainActivity : ComponentActivity() {
@@ -41,6 +42,7 @@ open class MainActivity : ComponentActivity() {
                             workspaceRepository = WorkspaceRepositoryProvider.create(applicationContext),
                             emailAuthService = EmailAuthServiceProvider.create(),
                             cloudListingsGateway = CloudListingsGatewayProvider.create(),
+                            stateDispatcher = Dispatchers.Main.immediate,
                         ),
                     ) ?: throw IllegalStateException("Could not create LandsomeAppStateHolder.")
                 }
