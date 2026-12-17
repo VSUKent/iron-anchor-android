@@ -915,7 +915,7 @@ fun ListingEditorScreen(
             FilterChip(
                 selected = transactionType == "rent",
                 onClick = { transactionType = "rent"; if (pricePeriod == "once") pricePeriod = "month" },
-                label = { Text("For Rent / Magpa-rent") },
+                label = { Text("For Rent") },
             )
         }
 

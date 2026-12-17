@@ -160,6 +160,7 @@ fun LandsomeApp(
     DisposableEffect(lifecycleOwner, stateHolder) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                stateHolder.cancelPendingBrowserOAuthIfNeeded(context)
                 scope.launch { stateHolder.syncVerificationUpdatesOnResume() }
             }
         }
@@ -227,7 +228,7 @@ fun LandsomeApp(
                     )
                 } else {
                     LandsomeHeaderBar(
-                        modeBadge = "Seller / Rent",
+                        modeBadge = "Seller / Landlord",
                         isDarkTheme = isDarkTheme,
                         onToggleTheme = { stateHolder.toggleLightDark(isDarkTheme) },
                         showUpdatesBell = false,
@@ -330,6 +331,10 @@ fun LandsomeApp(
                             onEmailSignUp = stateHolder::signUpWithEmail,
                             onSendPasswordReset = stateHolder::sendPasswordResetEmail,
                             onGoogleSignInSuccess = stateHolder::signInWithGoogleOutcome,
+                            onLaunchBrowserGoogleSignIn = { stateHolder.startBrowserGoogleOAuth(context) },
+                            isOAuthBrowserPending = state.isOAuthBrowserPending,
+                            authTransientError = state.authTransientError,
+                            onConsumeAuthTransientError = stateHolder::consumeAuthTransientError,
                             onContinueAsGuest = stateHolder::continueAsGuest,
                             googleSignInInvoker = GoogleSignInTestHook.invokerOverride,
                         )

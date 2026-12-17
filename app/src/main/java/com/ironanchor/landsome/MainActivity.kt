@@ -1,6 +1,8 @@
 package com.ironanchor.landsome
 
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -54,6 +56,7 @@ open class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ensureImageLoaderConfigured()
         enableEdgeToEdge()
+        handleIncomingAuthIntent(intent)
         setContent {
             val systemDark = isSystemInDarkTheme()
             val isDark = when (appStateHolder.state.themePreference) {
@@ -85,6 +88,20 @@ open class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingAuthIntent(intent)
+    }
+
+    private fun handleIncomingAuthIntent(intent: Intent?) {
+        val data: Uri = intent?.data ?: return
+        if (data.scheme == "landsome" && data.host == "auth-callback") {
+            appStateHolder.handleOAuthCallbackUri(data.toString(), applicationContext)
+            intent.data = null
         }
     }
 
