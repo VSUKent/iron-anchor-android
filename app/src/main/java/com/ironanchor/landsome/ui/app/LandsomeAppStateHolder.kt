@@ -1,10 +1,15 @@
 package com.ironanchor.landsome.ui.app
 
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import com.ironanchor.landsome.BuildConfig
 import com.ironanchor.landsome.data.AccountWorkspaceData
 import com.ironanchor.landsome.data.ApiConfigurationException
 import com.ironanchor.landsome.data.ApiException
@@ -17,6 +22,7 @@ import com.ironanchor.landsome.data.CloudListingsGateway
 import com.ironanchor.landsome.data.CloudMutationResult
 import com.ironanchor.landsome.data.EmailAuthOutcome
 import com.ironanchor.landsome.data.EmailAuthService
+import com.ironanchor.landsome.data.GoogleAuthManager
 import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.LISTINGS_PAGE_SIZE
 import com.ironanchor.landsome.data.Listing
@@ -29,6 +35,7 @@ import com.ironanchor.landsome.data.LocalPhotoManager
 import com.ironanchor.landsome.data.MapLinkValidationResult
 import com.ironanchor.landsome.data.MapLinkValidator
 import com.ironanchor.landsome.data.NoOpCloudListingsGateway
+import com.ironanchor.landsome.data.OAuthPkceVerifierStore
 import com.ironanchor.landsome.data.PasswordResetOutcome
 import com.ironanchor.landsome.data.SellerContactInfo
 import com.ironanchor.landsome.data.SellerListingDraft
@@ -46,6 +53,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.net.URI
+import java.net.URLDecoder
 import java.time.Instant
 import java.util.UUID
 
@@ -91,6 +100,8 @@ data class LandsomeUiState(
     val searchViewMode: SearchViewMode = SearchViewMode.LIST,
     val isBuyerUpdatesOpen: Boolean = false,
     val signInPromptReason: String? = null,
+    val isOAuthBrowserPending: Boolean = false,
+    val authTransientError: String? = null,
     val snackbarNotice: SnackbarNotice? = null,
     val defaultSellerContact: SellerContactInfo = SellerContactInfo(),
     // Public API browse & detail state
@@ -164,6 +175,7 @@ class LandsomeAppStateHolder(
     private val backgroundScope = CoroutineScope(SupervisorJob() + stateDispatcher)
     private var noticeSeq: Long = 0L
     private var hasLoadedCatalog = false
+    private var isExchangingOAuthCallback = false
 
     override fun onCleared() {
         backgroundScope.cancel()
@@ -402,6 +414,195 @@ class LandsomeAppStateHolder(
             is EmailAuthOutcome.ConfirmationRequired -> cloudAuth.message
             is EmailAuthOutcome.Error -> cloudAuth.message
         }
+    }
+
+    fun consumeAuthTransientError() {
+        if (state.authTransientError != null) {
+            state = state.copy(authTransientError = null)
+        }
+    }
+
+    fun startBrowserGoogleOAuth(context: Context): String? {
+        val supabaseUrl = BuildConfig.SUPABASE_URL.trim()
+        if (!supabaseUrl.startsWith("https://")) {
+            return "Browser Google Sign-In is unavailable because Supabase Auth is not configured."
+        }
+        val verifier = GoogleAuthManager.generatePkceVerifier()
+        val challenge = GoogleAuthManager.pkceS256Challenge(verifier)
+        OAuthPkceVerifierStore.save(context, verifier)
+        val oauthUrl = GoogleAuthManager.buildSupabaseGoogleOAuthUrl(
+            supabaseUrl = supabaseUrl,
+            redirectUri = GoogleAuthManager.OAUTH_REDIRECT_URI,
+            codeChallenge = challenge,
+        )
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(oauthUrl)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (context !is android.app.Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            state = state.copy(
+                isOAuthBrowserPending = true,
+                authTransientError = null,
+            )
+            context.startActivity(intent)
+            null
+        } catch (_: ActivityNotFoundException) {
+            OAuthPkceVerifierStore.clear(context)
+            state = state.copy(isOAuthBrowserPending = false)
+            "No web browser was found on this device to complete Google Sign-In. Please sign in with email instead."
+        } catch (_: Exception) {
+            OAuthPkceVerifierStore.clear(context)
+            state = state.copy(isOAuthBrowserPending = false)
+            "Could not open the browser for Google Sign-In. Please try again or sign in with email."
+        }
+    }
+
+    fun cancelPendingBrowserOAuthIfNeeded(context: Context) {
+        if (state.isOAuthBrowserPending && !isExchangingOAuthCallback) {
+            OAuthPkceVerifierStore.clear(context)
+            state = state.copy(isOAuthBrowserPending = false)
+        }
+    }
+
+    fun handleOAuthCallbackUri(
+        rawUri: String,
+        context: Context? = null,
+        verifierOverride: String? = null,
+    ) {
+        isExchangingOAuthCallback = true
+        state = state.copy(
+            isOAuthBrowserPending = true,
+            authTransientError = null,
+        )
+        backgroundScope.launch {
+            completeOAuthCallbackUri(
+                rawUri = rawUri,
+                context = context,
+                verifierOverride = verifierOverride,
+            )
+        }
+    }
+
+    internal suspend fun completeOAuthCallbackUri(
+        rawUri: String,
+        context: Context? = null,
+        verifierOverride: String? = null,
+    ): String? {
+        isExchangingOAuthCallback = true
+        state = state.copy(
+            isOAuthBrowserPending = true,
+            authTransientError = null,
+        )
+        return try {
+            val parsed = runCatching { URI(rawUri) }.getOrNull()
+            val queryParams = parseUrlParams(parsed?.rawQuery)
+            val fragmentParams = parseUrlParams(parsed?.rawFragment)
+
+            val callbackError = queryParams["error_description"]
+                ?: fragmentParams["error_description"]
+                ?: queryParams["error"]
+                ?: fragmentParams["error"]
+            if (!callbackError.isNullOrBlank()) {
+                context?.let(OAuthPkceVerifierStore::clear)
+                val friendly = "Google Sign-In did not complete: $callbackError"
+                state = state.copy(authTransientError = friendly)
+                return friendly
+            }
+
+            val service = emailAuthService
+            if (service == null) {
+                val msg = "Authentication service is unavailable."
+                state = state.copy(authTransientError = msg)
+                return msg
+            }
+
+            val authCode = queryParams["code"]?.takeIf(String::isNotBlank)
+                ?: fragmentParams["code"]?.takeIf(String::isNotBlank)
+            val outcome = if (authCode != null) {
+                val verifier = verifierOverride?.takeIf(String::isNotBlank)
+                    ?: context?.let(OAuthPkceVerifierStore::consume)
+                    ?: ""
+                if (verifier.isBlank()) {
+                    EmailAuthOutcome.Error("Browser sign-in session expired. Please tap Continue with Google again.")
+                } else {
+                    service.exchangeOAuthPkceCode(authCode, verifier)
+                }
+            } else {
+                val accessToken = fragmentParams["access_token"]?.takeIf(String::isNotBlank)
+                    ?: queryParams["access_token"]?.takeIf(String::isNotBlank)
+                val refreshToken = fragmentParams["refresh_token"]?.takeIf(String::isNotBlank)
+                    ?: queryParams["refresh_token"]?.takeIf(String::isNotBlank)
+                val expiresIn = (fragmentParams["expires_in"] ?: queryParams["expires_in"])?.toLongOrNull()
+                val expiresAt = (fragmentParams["expires_at"] ?: queryParams["expires_at"])?.toLongOrNull()
+                    ?: expiresIn?.let { Instant.now().epochSecond + it }
+                context?.let(OAuthPkceVerifierStore::clear)
+                if (accessToken != null) {
+                    service.fetchUserFromAccessToken(
+                        accessToken = accessToken,
+                        refreshToken = refreshToken,
+                        expiresAtEpochSec = expiresAt,
+                    )
+                } else {
+                    EmailAuthOutcome.Error("Google Sign-In returned no authorization code. Please try again.")
+                }
+            }
+
+            when (outcome) {
+                is EmailAuthOutcome.Success -> {
+                    completeSignIn(
+                        UserSession.SignedIn(
+                            userUuid = outcome.userUuid,
+                            displayName = outcome.displayName,
+                            username = outcome.email,
+                            authProvider = AuthProvider.GOOGLE,
+                            avatarUrl = outcome.avatarUrl,
+                            accessToken = outcome.accessToken,
+                            refreshToken = outcome.refreshToken,
+                            expiresAtEpochSec = outcome.expiresAtEpochSec,
+                        ),
+                        banner = "Signed in with Google as ${outcome.displayName}.",
+                    )
+                    syncMyListingsFromCloud()
+                    null
+                }
+                is EmailAuthOutcome.ConfirmationRequired -> {
+                    state = state.copy(authTransientError = outcome.message)
+                    outcome.message
+                }
+                is EmailAuthOutcome.Error -> {
+                    state = state.copy(authTransientError = outcome.message)
+                    outcome.message
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            val msg = "Could not finish browser Google Sign-In. Please try again."
+            state = state.copy(authTransientError = msg)
+            msg
+        } finally {
+            isExchangingOAuthCallback = false
+            state = state.copy(isOAuthBrowserPending = false)
+        }
+    }
+
+    private fun parseUrlParams(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        for (pair in raw.split('&')) {
+            if (pair.isBlank()) continue
+            val idx = pair.indexOf('=')
+            val key = if (idx >= 0) pair.substring(0, idx) else pair
+            val value = if (idx >= 0) pair.substring(idx + 1) else ""
+            val decodedKey = runCatching { URLDecoder.decode(key, Charsets.UTF_8.name()) }.getOrDefault(key)
+            val decodedVal = runCatching { URLDecoder.decode(value, Charsets.UTF_8.name()) }.getOrDefault(value)
+            if (decodedKey.isNotBlank()) {
+                result[decodedKey] = decodedVal
+            }
+        }
+        return result
     }
 
     fun signInWithGoogleAccount(
@@ -687,7 +888,7 @@ class LandsomeAppStateHolder(
 
     fun switchMode() {
         if (!state.isSignedIn) {
-            requestSignIn("Sign in to switch to Seller / For Rent mode.")
+            requestSignIn("Sign in to switch to Seller / Landlord mode.")
             return
         }
         val next = if (state.rootScreen == RootScreen.SellerShell) AppMode.BUYER else AppMode.SELLER

@@ -687,6 +687,48 @@ class LandsomeAppStateHolderTest {
         assertEquals(1, holder.state.remoteListings.size)
         assertEquals("rent", holder.state.remoteListings.first().transactionType)
     }
+    @Test
+    fun browserOAuthPkceCallbackCompletesGoogleSignInAndClearsPendingState() = runBlocking {
+        val workspace = InMemoryWorkspaceRepository()
+        val auth = FakeEmailAuthService()
+        val holder = LandsomeAppStateHolder(StubListingsRepository(), workspace, auth)
+        holder.completeOnboarding()
+
+        val err = holder.completeOAuthCallbackUri(
+            rawUri = "landsome://auth-callback?code=pkce-code-42",
+            verifierOverride = "verifier-abc-123",
+        )
+
+        assertNull(err)
+        assertFalse(holder.state.isOAuthBrowserPending)
+        assertNull(holder.state.authTransientError)
+        assertEquals("pkce-code-42", auth.lastPkceCode)
+        assertEquals("verifier-abc-123", auth.lastPkceVerifier)
+        val session = holder.state.session as UserSession.SignedIn
+        assertEquals("cloud-pkce-uid-1", session.userUuid)
+        assertEquals(AuthProvider.GOOGLE, session.authProvider)
+        assertEquals(RootScreen.ModeChooser, holder.state.rootScreen)
+    }
+
+    @Test
+    fun browserOAuthCallbackWithErrorSetsTransientErrorAndClearsPendingState() = runBlocking {
+        val workspace = InMemoryWorkspaceRepository()
+        val holder = LandsomeAppStateHolder(StubListingsRepository(), workspace, FakeEmailAuthService())
+        holder.completeOnboarding()
+
+        val err = holder.completeOAuthCallbackUri(
+            rawUri = "landsome://auth-callback?error=access_denied&error_description=User+cancelled",
+        )
+
+        assertNotNull(err)
+        assertTrue(err!!.contains("User cancelled"))
+        assertFalse(holder.state.isOAuthBrowserPending)
+        assertEquals(err, holder.state.authTransientError)
+        assertEquals(UserSession.SignedOut, holder.state.session)
+
+        holder.consumeAuthTransientError()
+        assertNull(holder.state.authTransientError)
+    }
 }
 
 private val BRGY_1 = CatalogEntry("11111111-1111-4111-8111-000000000001", "Guadalupe")
@@ -742,6 +784,8 @@ private class StubListingsRepository : ListingsRepository {
 private class FakeEmailAuthService : EmailAuthService {
     var lastResetEmail: String? = null
     var lastGoogleNonce: String? = null
+    var lastPkceCode: String? = null
+    var lastPkceVerifier: String? = null
 
     override suspend fun signIn(email: String, password: String): EmailAuthOutcome =
         EmailAuthOutcome.Success(
@@ -784,6 +828,22 @@ private class FakeEmailAuthService : EmailAuthService {
             refreshToken = "refresh-google-1",
             expiresAtEpochSec = 4_000_000_000L,
             avatarUrl = fallbackAvatarUrl,
+        )
+    }
+
+    override suspend fun exchangeOAuthPkceCode(
+        authCode: String,
+        codeVerifier: String,
+    ): EmailAuthOutcome {
+        lastPkceCode = authCode
+        lastPkceVerifier = codeVerifier
+        return EmailAuthOutcome.Success(
+            userUuid = "cloud-pkce-uid-1",
+            displayName = "Browser Google User",
+            email = "browser@gmail.com",
+            accessToken = "jwt-pkce-1",
+            refreshToken = "refresh-pkce-1",
+            expiresAtEpochSec = 4_000_000_000L,
         )
     }
 }

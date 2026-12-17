@@ -998,7 +998,7 @@ fun ProfileTab(
                             if (isSellerWorkspace) {
                                 "Switch to Buyer / Renter Mode"
                             } else {
-                                "Switch to Seller / Magpa-rent Mode"
+                                "Switch to Seller / Landlord Mode"
                             },
                         )
                     }

@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,8 @@ import com.ironanchor.landsome.data.AppMode
 import com.ironanchor.landsome.data.GoogleAuthManager
 import com.ironanchor.landsome.data.GoogleSignInOutcome
 import com.ironanchor.landsome.data.PasswordResetOutcome
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -117,6 +120,10 @@ fun LoginScreen(
     onGoogleSignInSuccess: suspend (GoogleSignInOutcome.Success) -> String?,
     onContinueAsGuest: () -> Unit,
     modifier: Modifier = Modifier,
+    onLaunchBrowserGoogleSignIn: () -> String? = { null },
+    isOAuthBrowserPending: Boolean = false,
+    authTransientError: String? = null,
+    onConsumeAuthTransientError: () -> Unit = {},
     googleSignInInvoker: (suspend () -> GoogleSignInOutcome)? = null,
 ) {
     val context = LocalContext.current
@@ -132,6 +139,8 @@ fun LoginScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var infoMessage by remember { mutableStateOf<String?>(null) }
     var isGoogleSigningIn by remember { mutableStateOf(false) }
+    var googleSignInJob by remember { mutableStateOf<Job?>(null) }
+    var showBrowserFallbackOption by remember { mutableStateOf(false) }
     var isEmailSubmitting by remember { mutableStateOf(false) }
     var showForgotDialog by remember { mutableStateOf(false) }
     var resetEmail by remember { mutableStateOf("") }
@@ -139,8 +148,42 @@ fun LoginScreen(
     var resetFeedback by remember { mutableStateOf<String?>(null) }
     var resetIsError by remember { mutableStateOf(false) }
 
+    val googleBusy = isGoogleSigningIn || isOAuthBrowserPending
+
+    LaunchedEffect(authTransientError) {
+        if (!authTransientError.isNullOrBlank()) {
+            errorMessage = authTransientError
+            infoMessage = null
+            onConsumeAuthTransientError()
+        }
+    }
+
+    LaunchedEffect(isGoogleSigningIn) {
+        if (isGoogleSigningIn) {
+            delay(4_000L)
+            showBrowserFallbackOption = true
+        } else {
+            showBrowserFallbackOption = false
+        }
+    }
+
+    fun launchBrowserFallback(reason: String? = null) {
+        googleSignInJob?.cancel()
+        googleSignInJob = null
+        isGoogleSigningIn = false
+        showBrowserFallbackOption = false
+        val browserErr = onLaunchBrowserGoogleSignIn()
+        if (browserErr != null) {
+            errorMessage = browserErr
+            infoMessage = null
+        } else if (!reason.isNullOrBlank()) {
+            infoMessage = reason
+            errorMessage = null
+        }
+    }
+
     fun submitEmailForm() {
-        if (isEmailSubmitting || isGoogleSigningIn) return
+        if (isEmailSubmitting || googleBusy) return
         focusManager.clearFocus()
         errorMessage = null
         infoMessage = null
@@ -152,19 +195,22 @@ fun LoginScreen(
         confirmPasswordVisible = false
         isEmailSubmitting = true
         scope.launch {
-            if (isCreateAccountMode) {
-                val (ok, msg) = onEmailSignUp(email, password, displayName)
-                if (ok && msg != null) {
-                    infoMessage = msg
-                    confirmPassword = ""
-                    isCreateAccountMode = false
-                } else if (!ok) {
-                    errorMessage = msg
+            try {
+                if (isCreateAccountMode) {
+                    val (ok, msg) = onEmailSignUp(email, password, displayName)
+                    if (ok && msg != null) {
+                        infoMessage = msg
+                        confirmPassword = ""
+                        isCreateAccountMode = false
+                    } else if (!ok) {
+                        errorMessage = msg
+                    }
+                } else {
+                    errorMessage = onEmailSignIn(email, password)
                 }
-            } else {
-                errorMessage = onEmailSignIn(email, password)
+            } finally {
+                isEmailSubmitting = false
             }
-            isEmailSubmitting = false
         }
     }
 
@@ -241,47 +287,79 @@ fun LoginScreen(
 
                 Button(
                     onClick = {
-                        if (isGoogleSigningIn || isEmailSubmitting) return@Button
+                        if (googleBusy || isEmailSubmitting) return@Button
                         errorMessage = null
                         infoMessage = null
                         isGoogleSigningIn = true
-                        scope.launch {
-                            val outcome = if (googleSignInInvoker != null) {
-                                googleSignInInvoker()
-                            } else {
-                                GoogleAuthManager.signIn(context)
-                            }
-                            when (outcome) {
-                                is GoogleSignInOutcome.Success -> {
-                                    val cloudErr = onGoogleSignInSuccess(outcome)
-                                    if (cloudErr != null) {
-                                        errorMessage = cloudErr
-                                    }
+                        googleSignInJob = scope.launch {
+                            try {
+                                val outcome = if (googleSignInInvoker != null) {
+                                    googleSignInInvoker()
+                                } else {
+                                    GoogleAuthManager.signIn(context)
                                 }
-                                GoogleSignInOutcome.Cancelled -> Unit
-                                is GoogleSignInOutcome.NotConfigured -> errorMessage = outcome.message
-                                is GoogleSignInOutcome.Error -> errorMessage = outcome.message
+                                when (outcome) {
+                                    is GoogleSignInOutcome.Success -> {
+                                        val cloudErr = onGoogleSignInSuccess(outcome)
+                                        if (cloudErr != null) {
+                                            errorMessage = cloudErr
+                                        }
+                                    }
+                                    is GoogleSignInOutcome.FallbackToBrowser -> {
+                                        isGoogleSigningIn = false
+                                        val browserErr = onLaunchBrowserGoogleSignIn()
+                                        if (browserErr != null) {
+                                            errorMessage = browserErr
+                                        } else {
+                                            infoMessage = outcome.reason
+                                        }
+                                    }
+                                    GoogleSignInOutcome.Cancelled -> Unit
+                                    is GoogleSignInOutcome.NotConfigured -> errorMessage = outcome.message
+                                    is GoogleSignInOutcome.Error -> errorMessage = outcome.message
+                                }
+                            } finally {
+                                isGoogleSigningIn = false
+                                googleSignInJob = null
                             }
-                            isGoogleSigningIn = false
                         }
                     },
-                    enabled = !isGoogleSigningIn && !isEmailSubmitting,
+                    enabled = !googleBusy && !isEmailSubmitting,
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
                         .testTag("google-signin-button"),
                 ) {
-                    if (isGoogleSigningIn) {
+                    if (googleBusy) {
                         CircularProgressIndicator(
                             color = MaterialTheme.colorScheme.onPrimary,
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("Signing in with Google...")
+                        Text(
+                            if (isOAuthBrowserPending) {
+                                "Completing sign-in in browser..."
+                            } else {
+                                "Signing in with Google..."
+                            },
+                        )
                     } else {
                         Text("Continue with Google")
+                    }
+                }
+
+                if (showBrowserFallbackOption && isGoogleSigningIn) {
+                    TextButton(
+                        onClick = {
+                            launchBrowserFallback("Continuing Google Sign-In in your browser...")
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .testTag("google-browser-fallback-button"),
+                    ) {
+                        Text("Taking too long? Sign in with browser")
                     }
                 }
 
@@ -472,7 +550,7 @@ fun LoginScreen(
 
                 OutlinedButton(
                     onClick = { submitEmailForm() },
-                    enabled = !isEmailSubmitting && !isGoogleSigningIn,
+                    enabled = !isEmailSubmitting && !googleBusy,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
                     shape = RoundedCornerShape(999.dp),
                     modifier = Modifier
@@ -593,17 +671,20 @@ fun LoginScreen(
                         isSendingReset = true
                         resetFeedback = null
                         scope.launch {
-                            when (val res = onSendPasswordReset(resetEmail)) {
-                                is PasswordResetOutcome.Sent -> {
-                                    resetIsError = false
-                                    resetFeedback = res.message
+                            try {
+                                when (val res = onSendPasswordReset(resetEmail)) {
+                                    is PasswordResetOutcome.Sent -> {
+                                        resetIsError = false
+                                        resetFeedback = res.message
+                                    }
+                                    is PasswordResetOutcome.Error -> {
+                                        resetIsError = true
+                                        resetFeedback = res.message
+                                    }
                                 }
-                                is PasswordResetOutcome.Error -> {
-                                    resetIsError = true
-                                    resetFeedback = res.message
-                                }
+                            } finally {
+                                isSendingReset = false
                             }
-                            isSendingReset = false
                         }
                     },
                     enabled = !isSendingReset,
@@ -739,7 +820,7 @@ fun ModeChooserScreen(
                     }
                     Column {
                         Text(
-                            text = "Seller / Magpa-rent",
+                            text = "Seller / Landlord",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.secondary,
                         )

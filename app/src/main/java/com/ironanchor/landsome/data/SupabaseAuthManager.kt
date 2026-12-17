@@ -48,6 +48,17 @@ interface EmailAuthService {
 
     suspend fun refreshSession(refreshToken: String): EmailAuthOutcome =
         EmailAuthOutcome.Error("Session refresh is unavailable.")
+
+    suspend fun exchangeOAuthPkceCode(
+        authCode: String,
+        codeVerifier: String,
+    ): EmailAuthOutcome = EmailAuthOutcome.Error("Browser OAuth sign-in is unavailable.")
+
+    suspend fun fetchUserFromAccessToken(
+        accessToken: String,
+        refreshToken: String? = null,
+        expiresAtEpochSec: Long? = null,
+    ): EmailAuthOutcome = EmailAuthOutcome.Error("Browser OAuth session lookup is unavailable.")
 }
 
 internal object EmailAuthServiceProvider {
@@ -142,7 +153,7 @@ class SupabaseEmailAuthService internal constructor(
                     )
                 } else {
                     EmailAuthOutcome.ConfirmationRequired(
-                        "Account created! Check $userEmail and tap Confirm email address, then log in.",
+                        "Account created! Check $userEmail (including Spam) and tap Confirm email address, then log in.",
                     )
                 }
             },
@@ -221,6 +232,55 @@ class SupabaseEmailAuthService internal constructor(
                 onFailure = { msg -> EmailAuthOutcome.Error(msg) },
             )
         }
+
+    override suspend fun exchangeOAuthPkceCode(
+        authCode: String,
+        codeVerifier: String,
+    ): EmailAuthOutcome = withContext(Dispatchers.IO) {
+        val cleanCode = authCode.trim()
+        val cleanVerifier = codeVerifier.trim()
+        if (cleanCode.isEmpty() || cleanVerifier.isEmpty()) {
+            return@withContext EmailAuthOutcome.Error("Browser sign-in session expired. Please try again.")
+        }
+        if (!isConfigured()) {
+            return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
+        }
+        val body = JSONObject()
+            .put("auth_code", cleanCode)
+            .put("code_verifier", cleanVerifier)
+            .toString()
+        postJson("auth/v1/token?grant_type=pkce", body).fold(
+            onSuccess = { json -> parseSessionResponse(json) },
+            onFailure = { msg -> EmailAuthOutcome.Error(msg) },
+        )
+    }
+
+    override suspend fun fetchUserFromAccessToken(
+        accessToken: String,
+        refreshToken: String?,
+        expiresAtEpochSec: Long?,
+    ): EmailAuthOutcome = withContext(Dispatchers.IO) {
+        val cleanToken = accessToken.trim()
+        if (cleanToken.isEmpty()) {
+            return@withContext EmailAuthOutcome.Error("Missing browser sign-in token. Please try again.")
+        }
+        if (!isConfigured()) {
+            return@withContext EmailAuthOutcome.Error("Supabase Auth is not configured.")
+        }
+        getJson("auth/v1/user", bearerToken = cleanToken).fold(
+            onSuccess = { userJson ->
+                val wrapped = JSONObject()
+                    .put("user", userJson)
+                    .put("access_token", cleanToken)
+                    .apply {
+                        if (!refreshToken.isNullOrBlank()) put("refresh_token", refreshToken)
+                        if (expiresAtEpochSec != null && expiresAtEpochSec > 0L) put("expires_at", expiresAtEpochSec)
+                    }
+                parseSessionResponse(wrapped)
+            },
+            onFailure = { msg -> EmailAuthOutcome.Error(msg) },
+        )
+    }
 
     private fun parseSessionResponse(
         json: JSONObject,
@@ -322,12 +382,55 @@ class SupabaseEmailAuthService internal constructor(
         }
     }
 
+    private fun getJson(path: String, bearerToken: String): HttpResult {
+        val base = supabaseUrl.trim().trimEnd('/')
+        return try {
+            val connection = connectionFactory(URL("$base/$path"))
+            connection.requestMethod = "GET"
+            connection.connectTimeout = TIMEOUT_MS
+            connection.readTimeout = TIMEOUT_MS
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("apikey", publishableKey.trim())
+            connection.setRequestProperty("Authorization", "Bearer $bearerToken")
+            try {
+                val code = connection.responseCode
+                val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                val raw = stream?.readUtf8().orEmpty().trim()
+                val parsed = if (raw.isEmpty()) {
+                    JSONObject()
+                } else {
+                    try {
+                        JSONObject(raw)
+                    } catch (_: JSONException) {
+                        JSONObject()
+                    }
+                }
+                if (code in 200..299) {
+                    HttpResult.Ok(parsed)
+                } else {
+                    HttpResult.Err(extractErrorMessage(code, parsed))
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (_: IOException) {
+            HttpResult.Err("Could not reach the authentication service. Check your internet connection and try again.")
+        } catch (_: Exception) {
+            HttpResult.Err("Authentication request failed. Please try again.")
+        }
+    }
+
     private fun extractErrorMessage(statusCode: Int, json: JSONObject): String {
+        val errorCode = json.optString("error_code").trim().lowercase()
         val serverMsg = json.optString("msg").takeIf(String::isNotBlank)
             ?: json.optString("error_description").takeIf(String::isNotBlank)
             ?: json.optString("message").takeIf(String::isNotBlank)
         return when {
-            statusCode == 429 -> "Too many requests. Please wait a minute before trying again."
+            statusCode == 429 && (
+                errorCode == "over_email_send_rate_limit" ||
+                    serverMsg?.contains("email rate limit", ignoreCase = true) == true
+                ) -> "Email confirmation limit was temporarily reached. Please try again later or use Continue with Google."
+            statusCode == 429 -> serverMsg ?: "Too many attempts right now. Please wait a moment and try again."
             serverMsg != null -> serverMsg
             statusCode == 400 -> "Invalid email or password."
             else -> "Authentication error (HTTP $statusCode). Please try again."
